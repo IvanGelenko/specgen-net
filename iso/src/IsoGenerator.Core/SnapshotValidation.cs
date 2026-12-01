@@ -4,6 +4,13 @@ public sealed record ValidationResult(IReadOnlyList<string> Errors, IReadOnlyLis
 
 public static class SnapshotValidation
 {
+    public static void RequireCapturedParts(IEnumerable<string> expected,IEnumerable<string> captured,string line)
+    {
+        var missing=expected.Except(captured,StringComparer.OrdinalIgnoreCase).OrderBy(handle=>handle,StringComparer.OrdinalIgnoreCase).ToArray();
+        if(missing.Length>0)
+            throw new InvalidDataException($"Линия {line}: не захвачено объектов: {missing.Length}. Идентификаторы: {string.Join(", ",missing)}.");
+    }
+
     public static ValidationResult Validate(PipelineSnapshot snapshot)
     {
         var errors=new List<string>(); var warnings=new List<string>();

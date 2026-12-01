@@ -56,7 +56,10 @@ internal static class PlantSnapshotReader
         {
             cancellationToken.ThrowIfCancellationRequested();
             if(tr.GetObject(id,OpenMode.ForRead) is not PlantPart or Equipment||id.ObjectClass.Name=="AcPpDb3dConnector")continue;
-            if(scope is not null&&!scope.Contains(id.Handle.ToString()))continue;
+            string handle=id.Handle.ToString();
+            bool requested=scope?.Contains(handle)==true;
+            if(!requested&&drawingLines?.TryGetValue(handle,out string? resolvedLine)==true&&
+                !string.Equals(resolvedLine.Trim(),line,StringComparison.OrdinalIgnoreCase))continue;
             Dictionary<string,string> props;
             try{props=Properties(id);}catch(System.Exception ex){throw new InvalidDataException($"Не прочитаны свойства {id.Handle}: {ex.Message}");}
             if(propertyHints?.TryGetValue(id.Handle.ToString(),out var hints)==true)foreach(var pair in hints)props[pair.Key]=pair.Value;
@@ -75,7 +78,7 @@ internal static class PlantSnapshotReader
                 }
                 catch(System.Exception ex){warnings.Add($"{id.Handle}: не прочитаны встроенные свойства опоры: {ex.Message}");}
             }
-            if(scope is not null)props["LineNumberTag"]=line;
+            if(requested)props["LineNumberTag"]=line;
             if(string.Equals(props.GetValueOrDefault("LineNumberTag")?.Trim(),line,StringComparison.OrdinalIgnoreCase)){propertyCache[id]=props;queue.Enqueue(id);}
         }
         var seen=new HashSet<ObjectId>();var parts=new List<ModelPart>();var accessories=new List<ModelPart>();var links=new Dictionary<string,Connection>();
@@ -100,7 +103,8 @@ internal static class PlantSnapshotReader
                 if(end.Length==0)end=port.EndType??"";
                 readPorts.Add(new(port.Name,Point(port.Position),Vector(port.Direction),end));
             }
-            parts.Add(new(filename,id.Handle.ToString(),id.ObjectClass.Name,line,readPorts,propertyCache.GetValueOrDefault(id)??new(),part is InlineAsset asset?Vector(asset.ZAxis):null));
+            var partProperties=propertyCache.GetValueOrDefault(id)??new();
+            parts.Add(new(filename,id.Handle.ToString(),id.ObjectClass.Name,line,readPorts,partProperties,part is InlineAsset asset?Vector(asset.ZAxis):null));
             var attached=connections.GetConnections(id);
             bool OwnsAccessories()
             {
@@ -122,11 +126,18 @@ internal static class PlantSnapshotReader
                 if(owner.Length==0)warnings.Add($"{id.Handle}: не удалось определить линию соединения для учёта его деталей.");
                 return owner.Equals(line,StringComparison.OrdinalIgnoreCase);
             }
-            if(part is Connector connector&&connector.NumSubParts>0&&OwnsAccessories())
+            if(part is Connector connector&&connector.NumSubParts>0)
             {
+                bool ownsAccessories=OwnsAccessories();
                 for(int index=0;index<connector.NumSubParts;index++)
                 {
-                    var subpart=connector.GetSubPart(index);if(subpart is WeldSubPart)continue;
+                    var subpart=connector.GetSubPart(index);
+                    if(subpart is WeldSubPart)
+                    {
+                        partProperties[WeldPlanner.NativeWeldProperty]="1";
+                        continue;
+                    }
+                    if(!ownsAccessories)continue;
                     var properties=subpart.PartSizeProperties;
                     if(properties is null)
                         throw new InvalidDataException($"{id.Handle}#{index}: не прочитаны каталожные свойства детали соединения.");
@@ -162,6 +173,7 @@ internal static class PlantSnapshotReader
             }
         }
         var own=parts.Select(p=>p.Handle).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if(scope is not null)SnapshotValidation.RequireCapturedParts(scope,own,line);
         var drawingMarkers=IsoMarkerReader.Read(model,tr,cancellationToken,warnings);
         var markers=drawingMarkers.Where(marker=>own.Contains(marker.HostHandle)).ToList();
         var orphans=drawingMarkers.Where(marker=>marker.HostHandle.Length==0).ToArray();

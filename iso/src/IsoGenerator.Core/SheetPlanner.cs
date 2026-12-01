@@ -72,10 +72,10 @@ public static class SheetPlanner
                 labels.Add(new(p.Handle,"instrument-tag",anchor,tag,Anchor:anchor));
                 continue;
             }
-            if(symbolMap is not null&&kind!=ComponentKind.Pipe&&ends.Length>0)
+            if(kind!=ComponentKind.Pipe&&ends.Length>0&&(symbolMap is not null||ends.Length==1))
             {
-                var definition=IsoDefinition.Parse(p.SymbolDefinition);var block=symbolMap.Resolve(definition.Skey);
-                if(block is null||(symbolMap.Catalog is {} catalog&&catalog.Find(block) is null))
+                var definition=IsoDefinition.Parse(p.SymbolDefinition);var block=symbolMap?.Resolve(definition.Skey);
+                if(block is null||(symbolMap?.Catalog is {} catalog&&catalog.Find(block) is null))
                 {
                     var placeholder=MissingIsoSymbol.Create(p,ends.Select(e=>Project(e.Position)).ToArray(),quarterTurns);symbols.Add(placeholder);
                     var placeholderCenter=placeholder.Origin;
@@ -87,7 +87,7 @@ public static class SheetPlanner
                     if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,"position",new(placeholderCenter.X+7,placeholderCenter.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:placeholderCenter,NearbyAnchors:ends.Select(e=>Project(e.Position)).ToArray()));
                     if(BomCategories.Classify(p)==BomCategory.Supports)
                     {string type=Get(p,"underSupportType").Trim();if(type.Any(char.IsLetterOrDigit)){var anchor=Project(ends[0].Position);labels.Add(new(p.Handle,"support-type",anchor,type,Anchor:anchor));}}
-                    string reason=block is null?"не найдено сопоставление SKEY":
+                    string reason=symbolMap is null?"отсутствует библиотека проекта":block is null?"не найдено сопоставление SKEY":
                         symbolMap.Catalog?.RejectedBlocks?.GetValueOrDefault(block) is {} problem?$"блок {block} найден, {problem}":
                         "в библиотеке проекта отсутствует блок "+block;
                     warnings.Add($"{p.Handle}: {p.SymbolDefinition}: {reason}; установлен резервный символ 10×10 мм с крестом.");
@@ -132,7 +132,7 @@ public static class SheetPlanner
             SheetPoint c;
             if(kind==ComponentKind.Elbow)
             {
-                var corner=PipelineTopology.ElbowCorner(p,ends[0],ends[1]);
+                var corner=layout.Topology.CornerOf(p,ends[0],ends[1]);
                 if(corner is null)
                 {
                     var dir=Unit(ends[0].Direction);
@@ -264,16 +264,17 @@ public static class SheetPlanner
             labels.Add(new(owner.Handle,"position-group",new(anchor.X+2,anchor.Y+3),text,Anchor:anchor,NearbyAnchors:points));
         }
         projectionSource=null;
-        InsulationPlanner.Add(snapshot,Project,symbols,strokes,layout.Project);
+        InsulationPlanner.Add(snapshot,Project,symbols,strokes,layout.Project,layout.Topology);
         var route=layout.Topology;
         var hiddenGaskets=FlangedJointPolicy.Find(snapshot).Select(j=>j.Handle).ToHashSet(StringComparer.OrdinalIgnoreCase);
         // Tap offsets remain in the model graph for dimensions and welds, but have no visible body.
         foreach(var edge in route.Edges.Where(e=>e.Kind==ComponentKind.Joint&&!hiddenGaskets.Contains(e.Source)))
             strokes.Add(new(edge.Source,"joint",new[]{layout.Project(route.Nodes[edge.A].Point,route.Nodes[edge.A].Source),layout.Project(route.Nodes[edge.B].Point,route.Nodes[edge.B].Source)}));
-                foreach(var continuation in continuations??Array.Empty<SheetContinuation>())
+        foreach(var continuation in continuations??Array.Empty<SheetContinuation>())
         {
             var part=snapshot.Parts.Single(p=>p.Handle==continuation.Handle);
-            var point=layout.Project(part.Ports.Single(p=>p.Name==continuation.Port).Position,part.Handle);
+            var port=part.Ports.Single(p=>p.Name==continuation.Port);
+            var point=layout.Project(port.Position,part.Handle);
             var breakPoint=point;
             var contextPaths=(contextStrokes??Array.Empty<Stroke>()).Where(st=>st.Role.StartsWith("context-",StringComparison.Ordinal)&&st.Points.Count>1).Select(st=>st.Points.ToArray()).ToArray();
             var usedContext=new HashSet<int>();
@@ -283,7 +284,8 @@ public static class SheetPlanner
                 if(next<0)break;usedContext.Add(next);var path=contextPaths[next];
                 bool begins=Math.Sqrt(Math.Pow(path[0].X-breakPoint.X,2)+Math.Pow(path[0].Y-breakPoint.Y,2))<.01;
                 breakPoint=begins?path[^1]:path[0];
-            }            var portDirection=part.Ports.Single(p=>p.Name==continuation.Port).Direction;
+            }
+            var portDirection=port.Direction;
             var projectedDirection=IsometricProjection.Project(portDirection,quarterTurns:quarterTurns);
             double directionLength=Math.Sqrt(projectedDirection.X*projectedDirection.X+projectedDirection.Y*projectedDirection.Y);
             if(directionLength<1e-8)throw new InvalidDataException("Не определено направление знака разрыва: "+part.Handle);
@@ -291,8 +293,8 @@ public static class SheetPlanner
             var section=IsoSymbolPlacement.Transverse(portDirection,quarterTurns);
             SheetPoint BreakAt(double across,double along)=>new(breakPoint.X+section.X*across+ux*along,breakPoint.Y+section.Y*across+uy*along);
             strokes.Add(new(part.Handle,"continuation-break",new[]{BreakAt(-4,0),BreakAt(-1.5,0),BreakAt(-.7,1.5),BreakAt(.7,-1.5),BreakAt(1.5,0),BreakAt(4,0)}));
-            labels.Add(new(part.Handle,"continuation",point,$"{continuation.Mark} / лист {continuation.OtherSheet}",Anchor:point,
-                LocalLink:new(continuation.Mark,continuation.OtherSheet)));
+            var link=new LocalSheetLink(continuation.Mark,continuation.OtherSheet,part.Line,port.Position.Z);
+            labels.Add(new(part.Handle,"continuation",point,link.Format(part.Line,continuation.OtherSheet),Anchor:point,LocalLink:link));
         }
         ExternalLineContextPlanner.Add(snapshot,layout,quarterTurns,symbolMap,strokes,symbols,labels);
         foreach(var connection in snapshot.EquipmentConnections??Array.Empty<EquipmentConnection>())
@@ -324,7 +326,7 @@ public static class SheetPlanner
         if(execution is not null)PipeCrossingBreaks.CheckProjectedOverlaps(strokes);
         dimensions.AddRange(DimensionChainPlanner.Build(snapshot,layout.Topology,Project,quarterTurns,symbols,strokes,layout.Project));
         SlopeNotation.Add(snapshot,Project,quarterTurns,strokes,labels,dimensions,layout.Project);
-        dimensions=DimensionRouting.Route(dimensions,strokes,symbols,quarterTurns,execution).ToList();
+        dimensions=DimensionRouting.Route(dimensions,strokes,symbols,quarterTurns,execution,route.VentDrainHostAxes).ToList();
         foreach(var marker in snapshot.IsoMarkers??Array.Empty<ModelIsoMarker>())
         {
             if(marker.InformationType!=1)continue;
@@ -357,7 +359,7 @@ public static class SheetPlanner
         dimensions=DimensionTextPlacement.Place(dimensions,dimensionObstacles,execution).ToList();
         if(DimensionRouting.CrossingCount(dimensions)>0)
         {
-            dimensions=DimensionRouting.Route(dimensions,strokes,symbols,quarterTurns,execution).ToList();
+            dimensions=DimensionRouting.Route(dimensions,strokes,symbols,quarterTurns,execution,route.VentDrainHostAxes).ToList();
             dimensions=DimensionTextPlacement.Place(dimensions,dimensionObstacles,execution).ToList();
             if(DimensionRouting.CrossingCount(dimensions)>0)warnings.Add("Пересечения размерных линий оформляются штатными разрывами DIMBREAK при выпуске DWG.");
         }
@@ -367,7 +369,7 @@ public static class SheetPlanner
             dimensions=DimensionTextPlacement.Place(aligned,dimensionObstacles,execution).ToList();
         if(DimensionRouting.LongWitnessThroughParallelRun(dimensions,strokes) is not null)
         {
-            dimensions=DimensionRouting.Route(dimensions,strokes,symbols,quarterTurns,execution).ToList();
+            dimensions=DimensionRouting.Route(dimensions,strokes,symbols,quarterTurns,execution,route.VentDrainHostAxes).ToList();
             dimensions=DimensionTextPlacement.Place(dimensions,dimensionObstacles,execution).ToList();
             if(DimensionRouting.LongWitnessThroughParallelRun(dimensions,strokes) is {} blocked)
                 throw new SheetCapacityException($"Размер {blocked.Label} проходит через соседнюю параллельную трубу.",blocked.SourceId,conflict:LayoutConflict.DimensionClearance);

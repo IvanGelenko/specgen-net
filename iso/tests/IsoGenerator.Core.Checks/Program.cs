@@ -84,6 +84,15 @@ PipelineSnapshot Snapshot(Part[] parts,Connection[] links)=>new(1,"test.dwg",par
 var equipmentLink=new EquipmentConnection(first.Handle,"S1","P100","S1","P-100","N1");
 var equipmentSnapshot=Snapshot(new[]{first},Array.Empty<Connection>()) with{EquipmentConnections=new[]{equipmentLink}};
 var equipmentScene=SheetPlanner.Build(equipmentSnapshot);
+bool incompleteCaptureRejected=false;
+try{SnapshotValidation.RequireCapturedParts(new[]{"a","BF18"},new[]{"A"},"L1");}
+catch(InvalidDataException ex){incompleteCaptureRejected=ex.Message.Contains("BF18",StringComparison.Ordinal);}
+Assert(incompleteCaptureRejected,"A requested model part cannot disappear during capture");
+bool missingGeometryRejected=false;
+try{SheetSetIntegrity.Validate(equipmentSnapshot,new[]{new PlannedSheet(1,1,equipmentSnapshot,
+    equipmentScene with{Strokes=equipmentScene.Strokes.Where(s=>s.Role!="pipe").ToArray()})},false);}
+catch(InvalidDataException ex){missingGeometryRejected=ex.Message.Contains("графика деталей A",StringComparison.Ordinal);}
+Assert(missingGeometryRejected,"A BOM entry alone does not satisfy drawing coverage");
 var equipmentNote=equipmentScene.Annotations.Single(a=>a.Role=="equipment-connection");
 Assert(equipmentNote.Text=="Подключение к P-100, штуцер N1\nОТМ. 0.000*"&&equipmentNote.Anchor.HasValue&&equipmentNote.LeaderKnee.HasValue,
     "An equipment connection uses a second leader line for elevation");
@@ -125,6 +134,20 @@ foreach(int sign in new[]{-1,1})
     var through=Snapshot(new[]{neck,valve,throughPipe},new[]{terminalJoint,new Connection(valve.Handle,"S2",throughPipe.Handle,"S1")});
     Assert(PaperSpan(new SchematicLayout(through,fixedScale:.5))>20,
         "A vertical through-run with an inline valve retains its normal paper scale");
+    foreach(bool alongX in new[]{true,false})
+    {
+        ModelPoint hostEnd=alongX?new(500,0,0):new(0,500,0);
+        var host=Pipe("vent-host",new(-hostEnd.X,-hostEnd.Y,0),hostEnd);
+        host=host with{Ports=host.Ports.Append(new Port("D1",default,new(0,0,sign),"TAP")).ToArray()};
+        var branchScene=SheetPlanner.Build(Snapshot(new[]{host,neck,valve},new[]{terminalJoint,
+            new Connection(host.Handle,"D1",neck.Handle,"S1")}));
+        var hostStroke=branchScene.Strokes.First(s=>s.Role=="pipe"&&s.SourceId==host.Handle);
+        var branchSize=branchScene.Dimensions.Single(d=>d.SourceId==neck.Handle&&d.Role=="chain"&&d.Millimeters==100);
+        var witness=branchSize.ExtensionDirection!.Value;
+        double hostX=hostStroke.Points[^1].X-hostStroke.Points[0].X,hostY=hostStroke.Points[^1].Y-hostStroke.Points[0].Y;
+        Assert(branchSize.DimensionLinePoint!.Value.X>branchSize.Start.X&&Math.Abs(witness.X*hostY-witness.Y*hostX)<1e-6,
+            "A clear vertical vent/drain dimension prefers the right side with witnesses parallel to its actual host");
+    }
 }
 var sideNeck=Pipe("side-neck",new(20,0,0),new(120,0,0));
 var sideValve=Pipe("side-valve",new(120,0,0),new(170,0,0)) with
@@ -265,12 +288,12 @@ var withOverflow=changedLine with{Accessories=extraRows};
 var expandedSheets=SheetSetPlanner.Build(withOverflow,remembered:persisted,remember:layout=>expandedLayout=layout);
 var lastDiagram=expandedSheets.Last();
 Assert(expandedSheets.Count>2&&expandedSheets.Skip(1).SkipLast(1).All(s=>s.Scene.BomOnly)&&
-       expandedSheets[0].Scene.Annotations.Any(a=>a.Role=="continuation"&&a.Text=="П1 / лист "+lastDiagram.Number),
+       expandedSheets[0].Scene.Annotations.Any(a=>a.Role=="continuation"&&a.Text=="П1 / см. L1\nлист "+lastDiagram.Number+"\nОТМ. 0.000*"),
        "Adding BOM pages keeps them after their geometry and updates the continuation");
 Assert(System.Text.Json.JsonSerializer.Serialize(lastDiagram.Scene.Strokes)==
        System.Text.Json.JsonSerializer.Serialize(untouched.Scene.Strokes),"BOM renumbering preserves adjacent geometry");
 var collapsedSheets=SheetSetPlanner.Build(changedLine,remembered:expandedLayout);
-Assert(collapsedSheets.Count==2&&collapsedSheets[0].Scene.Annotations.Any(a=>a.Role=="continuation"&&a.Text=="П1 / лист 2"),
+Assert(collapsedSheets.Count==2&&collapsedSheets[0].Scene.Annotations.Any(a=>a.Role=="continuation"&&a.Text=="П1 / см. L1\nлист 2\nОТМ. 0.000*"),
        "Removing BOM overflow restores the original continuation numbering");
 var removedCut=SheetSetPlanner.Build(linked,remembered:persisted);
 Assert(removedCut.Count==1,"Changing the manual boundary triggers a new partition");
@@ -283,7 +306,7 @@ var reverseOrder=Snapshot(new[]{third,first,second},routeLinks) with
 };
 var routeSheets=SheetSetPlanner.Build(reverseOrder);
 Assert(routeSheets.Select(sheet=>sheet.Snapshot.Parts.Single().Handle).SequenceEqual(new[]{"C","B","A"})&&
-       routeSheets[0].Scene.Annotations.Any(label=>label.Role=="continuation"&&label.Text.EndsWith("лист 2")),
+       routeSheets[0].Scene.Annotations.Any(label=>label.Role=="continuation"&&label.Text.EndsWith("\nлист 2\nОТМ. 0.000*")),
        "Sheet numbering follows connected sections from the start marker, independent of capture order");
 var numberedDocument=new Dictionary<string,(int Offset,IReadOnlyList<PlannedSheet> Sheets)>(StringComparer.OrdinalIgnoreCase)
 {
@@ -291,8 +314,16 @@ var numberedDocument=new Dictionary<string,(int Offset,IReadOnlyList<PlannedShee
 };
 var documentScene=DocumentSheetReferences.Apply(routeSheets[0],"150-KSN011-LS025C-HN",2,numberedDocument);
 Assert(documentScene.Annotations.Any(label=>label.Role=="continuation"&&
-       label.Text.EndsWith("см. 150-KSN011-LS025C-HN(L2) лист 4")),
+       label.Text.EndsWith("см. 150-KSN011-LS025C-HN(L2)\nлист 4\nОТМ. 0.000*")),
        "A continuation names the target drawing and uses the global page number");
+var raisedTransition=Pipe("raised",new(0,0,1234),new(1000,0,1234));
+var raisedScene=SheetPlanner.Build(Snapshot(new[]{raisedTransition},Array.Empty<Connection>()),
+    continuations:new[]{new SheetContinuation(raisedTransition.Handle,"S1","П1",2)},sheetCount:2);
+var raisedNote=raisedScene.Annotations.Single(a=>a.Role=="continuation");
+Assert(raisedNote.Text=="П1 / см. L1\nлист 2\nОТМ. +1.234*"&&raisedNote.LeaderKnee.HasValue&&
+    AnnotationPresentation.ForRole(raisedNote.Role).MultilineLeader&&
+    !raisedScene.Annotations.Any(a=>a.Role=="elevation"&&a.Anchor==raisedNote.Anchor),
+    "A continuation carries the actual model elevation in one three-line leader without a duplicate mark");
 var crossScene=new SheetScene("other",Array.Empty<Stroke>(),new[]{
     new Annotation("owner","external-line",new(100,100),"см. 150-KSN011-LS025C-HN\nОТМ. +0.000*",Anchor:new SheetPoint(100,100)),
     new Annotation("owner","external-line",new(200,200),"см. OUTSIDE",Anchor:new SheetPoint(200,200))},
@@ -301,7 +332,7 @@ var crossSnapshot=linked with{ExternalLineContexts=new[]{
     new ExternalLineContext("owner","S2","150-KSN011-LS025C-HN","A","S1",new[]{first},Array.Empty<Connection>())}};
 var crossPlan=new PlannedSheet(1,1,crossSnapshot,crossScene);
 var crossNumbered=DocumentSheetReferences.Apply(crossPlan,"other",5,numberedDocument);
-Assert(crossNumbered.Annotations.Any(label=>label.Text=="см. 150-KSN011-LS025C-HN(L3) лист 5\nОТМ. +0.000*")&&
+Assert(crossNumbered.Annotations.Any(label=>label.Text=="см. 150-KSN011-LS025C-HN(L3)\nлист 5\nОТМ. +0.000*")&&
        crossNumbered.Annotations.Any(label=>label.Text=="см. OUTSIDE"),
        "An external line reference finds the connected part on a later sheet and leaves outside documents intact");
 var placedReturnAngle=new Annotation("return-bend","bend-angle",new(130,60),"180°",Anchor:new SheetPoint(100,60));
@@ -453,6 +484,12 @@ var joint=new Part("test.dwg","J","AcPpDb3dConnector","L1",new[]{new Port("S1",n
 var withJoint=Snapshot(new[]{weldA,joint,weldB},new[]{new Connection("A","S2","J","S1"),new Connection("J","S2","B","S1")});
 var throughJoint=WeldPlanner.Build(withJoint,Plain);
 Assert(throughJoint.Markers.Count==1&&throughJoint.Markers[0].SourceId=="J","One connector produces one weld linked to the connector");
+var verifiedWeldJoint=joint with{Properties=new Dictionary<string,string>{{"IsoHasWeldSubPart","1"}}};
+var verifiedWeldSnapshot=withJoint with{Parts=new[]{weldA,verifiedWeldJoint,unknownB}};
+Assert(WeldPlanner.Build(verifiedWeldSnapshot,Plain).Markers.Single().SourceId=="J",
+    "A weld subpart confirmed by Plant produces a marker even if one end condition is blank");
+Assert(WeldPlanner.Build(verifiedWeldSnapshot with{Parts=new[]{flangedA,verifiedWeldJoint,unknownB}},Plain).Markers.Count==0,
+    "Unspecified end conditions do not turn a known flange face into a butt weld");
 var weldedElbow=weldA with{Properties=new Dictionary<string,string>{{"PnPClassName","Elbow"},
     {"ContentIsoSymbolDefinition","SKEY=BEBW,TYPE=BEND"}},
     Ports=weldA.Ports.Select(p=>p with{EndCondition=p.Name=="S1"?"BV":""}).ToArray()};
@@ -567,7 +604,8 @@ Assert(tallSheets.SelectMany(sheet=>sheet.Scene.Strokes).Where(stroke=>stroke.Ro
     "The selected minimum is applied to the paper geometry");
 Assert(tallSheets.SelectMany(s=>s.Snapshot.Parts).Select(p=>p.Handle).Distinct().Count()==40&&tallSheets.Sum(s=>s.Snapshot.Parts.Count)==40,"Every source component belongs to exactly one sheet");
 Assert(tallSheets.Sum(s=>s.Scene.Welds!.Count)==39,"Split boundary welds are retained exactly once");
-Assert(tallSheets.Sum(s=>s.Scene.Annotations.Count(a=>a.Text.Contains("/ лист")))==2*(tallSheets.Count-1),"Each sheet boundary has two reciprocal continuation references");
+Assert(tallSheets.Sum(s=>s.Scene.Annotations.Count(a=>a.Role=="continuation"))==2*(tallSheets.Count-1),
+    "Each sheet boundary has two reciprocal continuation references");
 Near(tallSheets.Sum(s=>s.Scene.BillOfMaterials.Sum(b=>b.Quantity)),4);
 Near(tallSheets.Sum(s=>s.Scene.Dimensions.Where(d=>d.Role=="chain").Sum(d=>d.Millimeters)),4000);
 Assert(SheetSetPlanner.Build(linked).Count==1,"Small route stays on a single sheet");
@@ -1657,6 +1695,33 @@ var ngDimensions=DimensionChainPlanner.Build(Snapshot(new[]{elbowNg,verticalNg},
 Assert(ngDimensions.Any(d=>d.Role=="overall"&&d.SourceIds!.Contains("ng-elbow")&&
     d.SourceIds.Contains("ng-pipe")&&d.Millimeters>1374&&d.Millimeters<1376),
     "The upper elbow contributes its vertical rise to the overall dimension");
+var ngHorizontalPort=elbowNg.Ports[1].Position;
+var ngHorizontal=Pipe("ng-horizontal",new(0,-2073,ngHorizontalPort.Z),ngHorizontalPort);
+var ngCatalogElbow=elbowNg with{Properties=new Dictionary<string,string>{{"PnPClassName","Elbow"},{"PathAngle","90"}}};
+var ngRightAngle=Snapshot(new[]{ngCatalogElbow,verticalNg,ngHorizontal},new[]{
+    new Connection("ng-pipe","S2","ng-elbow","S1"),new Connection("ng-horizontal","S2","ng-elbow","S2")});
+var ngRightDimensions=DimensionChainPlanner.Build(ngRightAngle,p=>IsometricProjection.Project(p));
+Assert(ngRightDimensions.Count==2&&ngRightDimensions.All(d=>d.SourceIds!.Contains("ng-elbow"))&&
+    ngRightDimensions.Any(d=>Math.Abs(d.Millimeters-2073)<1e-8)&&
+    ngRightDimensions.Any(d=>Math.Abs(d.Millimeters-ngHorizontalPort.Z)<1e-8),
+    "Both dimensions reach the axes intersection of square adjoining pipes despite rotated nominal elbow ports");
+var skewAngle=15*Math.PI/180;
+var skewAxis=new ModelPoint(-Math.Sin(skewAngle),-Math.Cos(skewAngle),0);
+var skewPort=new ModelPoint(75*skewAxis.X,75*skewAxis.Y,1375);
+var skewElbow=ngCatalogElbow with{Ports=new[]{
+    ngCatalogElbow.Ports[0] with{Direction=new(0,0,-1)},new Port("S2",skewPort,skewAxis)}};
+var skewTube=Pipe("ng-skewed",new(2000*skewAxis.X,2000*skewAxis.Y,1375),skewPort);
+var skewNg=ngRightAngle with{Parts=new[]{skewElbow,verticalNg,skewTube},Connections=new[]{
+    new Connection("ng-pipe","S2","ng-elbow","S1"),new Connection("ng-skewed","S2","ng-elbow","S2")}};
+SheetPoint ProjectSkewNg(ModelPoint point)=>IsometricProjection.Project(new(point.X*.1,point.Y*.1,point.Z*.1));
+var skewNgDimensions=DimensionChainPlanner.Build(skewNg,ProjectSkewNg);
+var skewNgStrokes=new List<Stroke>();var skewNgLabels=new List<Annotation>();
+SlopeNotation.Add(skewNg,ProjectSkewNg,0,skewNgStrokes,skewNgLabels,skewNgDimensions);
+Assert(skewNgDimensions.Any(d=>d.Role=="overall"&&d.SourceIds!.Contains("ng-elbow")&&
+    d.SourceIds.Contains("ng-skewed")&&Math.Abs(d.Millimeters-2000)<1e-8)&&
+    skewNgLabels.Any(a=>a.Role=="slope-angle"&&a.Text=="15°")&&
+    skewNgStrokes.Any(s=>s.Role=="slope-hatch"&&s.SourceId=="ng-skewed"),
+    "A genuinely skewed pipe keeps its hatched angle and its overall dimension to the elbow axis");
 Assert(SheetBom.RemoveRepeatedStandards("Труба ГОСТ 8732-2025/ В ГОСТ 8731-2025","ГОСТ 8732–2025")==
     "Труба В ГОСТ 8731-2025","Remove only the standard present in designation");
 Assert(SheetBom.RemoveRepeatedStandards("Опора-ОСТ 36-146-88","ОСТ 36-146-88")=="Опора",

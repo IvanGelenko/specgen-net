@@ -1,6 +1,9 @@
 namespace IsoGenerator.Core;
 
-public sealed record LocalSheetLink(string Mark,int Target);
+public sealed record LocalSheetLink(string Mark,int Target,string? Line=null,double? Elevation=null)
+{
+    internal string Format(string line,int sheet)=>$"{Mark} / см. {line}\nлист {sheet}\n{ElevationNotation.Format(Elevation!.Value)}";
+}
 public sealed record ExternalSheetLink(string Line,string OwnerPort,string Handle,string Port);
 
 public static class DocumentSheetReferences
@@ -18,7 +21,8 @@ public static class DocumentSheetReferences
     {
         if(ReadLocal(annotation) is not {} link)return annotation;
         int target=numbers[link.Target];
-        return annotation with{Text=$"{link.Mark} / лист {target}",LocalLink=link with{Target=target}};
+        return annotation with{Text=link is {Line:{} line,Elevation:not null}?link.Format(line,target):$"{link.Mark} / лист {target}",
+            LocalLink=link with{Target=target}};
     }
 
     public static SheetScene Apply(PlannedSheet sheet,string line,int offset,
@@ -42,7 +46,11 @@ public static class DocumentSheetReferences
         Annotation Update(Annotation label)
         {
             if(label.Role=="continuation"&&ReadLocal(label) is {} localLink)
-                return label with{Text=$"{localLink.Mark} / см. {ReferenceName(LocalName(line,localLink.Target,sheet.Total))}{pageSeparator}{offset+localLink.Target}"};
+            {
+                string name=ReferenceName(LocalName(line,localLink.Target,sheet.Total));
+                int target=offset+localLink.Target;
+                return label with{Text=localLink.Elevation.HasValue?localLink.Format(name,target):$"{localLink.Mark} / см. {name}{pageSeparator}{target}"};
+            }
             if(label.Role!="external-line")return label;
 
             int breakAt=label.Text.IndexOf('\n');
@@ -64,7 +72,8 @@ public static class DocumentSheetReferences
             }
             if(candidates.Length!=1)return label;
             int local=candidates[0].Number;
-            return label with{Text=$"см. {ReferenceName(LocalName(targetLine,local,other.Sheets.Count))}{pageSeparator}{other.Offset+local}"+
+            string separator=breakAt>=0?"\nлист ":pageSeparator;
+            return label with{Text=$"см. {ReferenceName(LocalName(targetLine,local,other.Sheets.Count))}{separator}{other.Offset+local}"+
                 (breakAt>=0?label.Text[breakAt..]:"")};
         }
 

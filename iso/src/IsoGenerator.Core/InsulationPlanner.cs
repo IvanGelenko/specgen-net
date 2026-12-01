@@ -13,7 +13,7 @@ internal static class InsulationPlanner
         if(m.Success&&double.TryParse(m.Groups[1].Value.Replace(',','.'),NumberStyles.Float,CultureInfo.InvariantCulture,out double rDesc)&&rDesc>0)return rDesc;
         return null;
     }
-    public static void Add(PipelineSnapshot snapshot,Func<ModelPoint,SheetPoint> project,IReadOnlyList<SymbolGlyph> symbols,List<Stroke> strokes,Func<ModelPoint,string,SheetPoint>? projectSource=null)
+    public static void Add(PipelineSnapshot snapshot,Func<ModelPoint,SheetPoint> project,IReadOnlyList<SymbolGlyph> symbols,List<Stroke> strokes,Func<ModelPoint,string,SheetPoint>? projectSource=null,PipelineTopology? topology=null)
     {
         double inherited=snapshot.Parts.Select(Thickness).Where(n=>n>0).Select(n=>n!.Value).DefaultIfEmpty(0).Max();
         var axes=new List<(string Source,SheetPoint A,SheetPoint B)>();
@@ -32,7 +32,7 @@ internal static class InsulationPlanner
                 // Library ports are not necessarily at +/-0.5. Use the same model
                 // port axes as the schematic, so offsets join the neighbouring pipe.
                 var a=ends[0];var b=ends[1];
-                elbowCorner=PipelineTopology.ElbowCorner(part,a,b);
+                elbowCorner=topology is null?PipelineTopology.ElbowCorner(part,a,b):topology.CornerOf(part,a,b);
                 if(elbowCorner is null)
                 {
                     List<SheetPoint>? chained=null;

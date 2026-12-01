@@ -27,6 +27,13 @@ public static class DimensionRouting
         SheetPoint At(SheetPoint point){double t=Dot(Sub(p,point),n)/Dot(ex,n);return new(point.X+ex.X*t,point.Y+ex.Y*t);}
         return (At(d.Start),At(d.End));
     }
+    static double VentDrainCost(PipeDimension row,SheetPoint direction)
+    {
+        var (arrow,_)=Line(row);
+        double sideCost=arrow.X>row.Start.X?0:30;
+        double directionCost=Math.Abs(Dot(row.ExtensionDirection!.Value,direction))>.99999?0:60;
+        return sideCost+directionCost;
+    }
     public static Segment[] GetSegments(IEnumerable<PipeDimension> rows)=>Segments(rows);
 
     static (string Source,Segment Axis)[] MainRuns(IReadOnlyList<Stroke> strokes)=>strokes
@@ -73,7 +80,7 @@ public static class DimensionRouting
             .SelectMany(s=>s.Points.Zip(s.Points.Skip(1),(a,b)=>new Segment(a,b,true))).ToArray();
         return MakeChoices(rows, isoAxes, TextObstacles(strokes,symbols), symbols, geometry, FittingEdges(symbols));
     }
-    static Choice[] MakeChoices(PipeDimension[] rows, SheetPoint[] isoAxes, IReadOnlyList<Stroke> strokes, IReadOnlyList<SymbolGlyph> symbols, Segment[] geometry, Segment[] fittings,PlanningExecution? execution=null,bool joinCorner=false)
+    static Choice[] MakeChoices(PipeDimension[] rows, SheetPoint[] isoAxes, IReadOnlyList<Stroke> strokes, IReadOnlyList<SymbolGlyph> symbols, Segment[] geometry, Segment[] fittings,PlanningExecution? execution=null,bool joinCorner=false,SheetPoint? ventDrainAxis=null)
     {
         var overall=rows.FirstOrDefault(d=>d.Role=="overall")??rows[0];var axis=Unit(Sub(overall.End,overall.Start));var n=new SheetPoint(-axis.Y,axis.X);
         if(Dot(n,overall.ExtensionDirection!.Value)<0)n=new(-n.X,-n.Y);
@@ -81,6 +88,7 @@ public static class DimensionRouting
         var exs=new List<SheetPoint>{overall.ExtensionDirection!.Value};
         bool vertical=Math.Abs(axis.X)<.05;
         if(vertical||joinCorner)exs.AddRange(isoAxes.Where(ex=>Math.Abs(Dot(ex,n))>.5&&Math.Abs(Dot(ex,exs[0]))<.999));
+        if(ventDrainAxis is {} hostAxis&&exs.All(ex=>Math.Abs(Dot(ex,hostAxis))<=.99999))exs.Add(hostAxis);
         // Try only the nearest lanes for alternate witness directions.
 
         var source=rows.SelectMany(d=>d.SourceIds??new[]{d.SourceId}).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -136,6 +144,7 @@ public static class DimensionRouting
                     DimensionTextPlacement.CollisionCount(placed,strokes,textSegments)*1000000+
                     lines.Where(line=>line.Baseline).Sum(line=>symbolEdges.Count(edge=>Cross(line,edge)))*5000+
                     modelCross*5000+witnessLength+(side==-1?.5:0)+(!exs[0].Equals(ex)?(vertical?1:6):0);
+                if(ventDrainAxis is {} preferred)cost+=VentDrainCost(placed[0],preferred);
                 choices.Add(new(placed.ToArray(),lines,cost));
             }
         }
@@ -291,7 +300,7 @@ public static class DimensionRouting
         Route(input,strokes,symbols,turns,null);
 
     internal static IReadOnlyList<PipeDimension> Route(IReadOnlyList<PipeDimension> input,IReadOnlyList<Stroke> strokes,
-        IReadOnlyList<SymbolGlyph> symbols,int turns,PlanningExecution? execution)
+        IReadOnlyList<SymbolGlyph> symbols,int turns,PlanningExecution? execution,IReadOnlyDictionary<string,ModelPoint>? ventDrainHostAxes=null)
     {
         if(input.Count==0)return input;
         var textStrokes=TextObstacles(strokes,symbols);
@@ -303,6 +312,14 @@ public static class DimensionRouting
         bool crossesGeometry=input.Any(d=>{var (a,b)=Line(d);var line=new Segment(a,b,true);return geometry.Any(g=>Cross(line,g))||TooCloseToFitting(line,fittings);});
         var groups=input.GroupBy(d=>d.ChainId).Select(g=>g.ToArray()).ToArray();
         PipeDimension Overall(PipeDimension[] rows)=>rows.FirstOrDefault(d=>d.Role=="overall")??rows[0];
+        var ventDrainAxes=new Dictionary<string,SheetPoint>();
+        if(ventDrainHostAxes is {Count:>0})foreach(var group in groups)
+        {
+            var row=Overall(group);
+            if(Math.Abs(Unit(Sub(row.End,row.Start)).X)>=.05||!ventDrainHostAxes.TryGetValue(row.SourceId,out var modelAxis))continue;
+            var axis=IsometricProjection.Project(modelAxis,quarterTurns:turns);
+            if(Math.Abs(axis.X)>.01&&Math.Abs(Unit(axis).X)>.5)ventDrainAxes.Add(row.ChainId,Unit(axis));
+        }
         var corners=new Dictionary<(string,string),(bool FirstAtEnd,bool SecondAtEnd)>();
         if(execution?.PreferDimensionCorners==true)
         for(int i=0;i<groups.Length;i++)
@@ -334,14 +351,15 @@ public static class DimensionRouting
             double gap=Math.Sqrt(Dot(delta,delta));
             return Math.Min(gap,30)*3;
         }
-        if(corners.Count==0&&CrossingCount(input)==0&&LongWitnessThroughParallelRun(input,strokes) is null&&PipeClearanceViolations(input,strokes)==0&&!crossesGeometry&&!crossesSymbols&&!input.Any(d=>InCorridor(d,strokes))&&DimensionTextPlacement.CollisionCount(input,textStrokes)==0)return input;
+        if(corners.Count==0&&!input.Any(row=>ventDrainAxes.TryGetValue(row.ChainId,out var axis)&&VentDrainCost(row,axis)>0)&&
+           CrossingCount(input)==0&&LongWitnessThroughParallelRun(input,strokes) is null&&PipeClearanceViolations(input,strokes)==0&&!crossesGeometry&&!crossesSymbols&&!input.Any(d=>InCorridor(d,strokes))&&DimensionTextPlacement.CollisionCount(input,textStrokes)==0)return input;
         double Extent(PipeDimension[] rows){var d=rows.FirstOrDefault(x=>x.Role=="overall")??rows[0];return Dot(Sub(d.End,d.Start),Sub(d.End,d.Start));}
         var isoAxes = new[] { new ModelPoint(1, 0, 0), new ModelPoint(0, 1, 0), new ModelPoint(0, 0, 1) }
             .Select(v => IsometricProjection.Project(v, quarterTurns: turns))
             .Select(v => { double l = Math.Sqrt(v.X * v.X + v.Y * v.Y); return new SheetPoint(v.X / l, v.Y / l); })
             .ToArray();
         Choice[] Choices(PipeDimension[] rows) => MakeChoices(rows, isoAxes, textStrokes, symbols, geometry, fittings,execution,
-            corners.Keys.Any(pair=>pair.Item1==rows[0].ChainId));
+            corners.Keys.Any(pair=>pair.Item1==rows[0].ChainId),ventDrainAxes.TryGetValue(rows[0].ChainId,out var axis)?axis:null);
         var options=groups.ToDictionary(g=>g[0].ChainId,Choices);
         foreach(var group in groups)
             if(options[group[0].ChainId].Length==0)

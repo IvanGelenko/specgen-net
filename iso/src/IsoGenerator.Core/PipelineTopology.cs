@@ -38,20 +38,28 @@ internal sealed class PipelineTopology
     public IReadOnlyList<Node> Nodes {get;}
     public IReadOnlyList<Edge> Edges {get;}
     public IReadOnlySet<string> CappedVentDrainPipes {get;}
+    public IReadOnlyDictionary<string,ModelPoint> VentDrainHostAxes {get;}
     readonly int[] roots;
-    PipelineTopology(IReadOnlyList<Node> nodes,IReadOnlyList<Edge> edges,int[] roots,IReadOnlySet<string> cappedVentDrainPipes)
+    readonly IReadOnlyDictionary<string,ModelPoint> connectedElbowCorners;
+    PipelineTopology(IReadOnlyList<Node> nodes,IReadOnlyList<Edge> edges,int[] roots,IReadOnlySet<string> cappedVentDrainPipes,
+        IReadOnlyDictionary<string,ModelPoint> connectedElbowCorners,IReadOnlyDictionary<string,ModelPoint> ventDrainHostAxes)
     {
         Nodes=nodes;
         Edges=edges;
         this.roots=roots;
         CappedVentDrainPipes=cappedVentDrainPipes;
+        this.connectedElbowCorners=connectedElbowCorners;
+        VentDrainHostAxes=ventDrainHostAxes;
     }
 
     public int Root(int node)=>roots[node];
+    public ModelPoint? CornerOf(Part part,Port a,Port b)=>connectedElbowCorners.TryGetValue(part.Handle,out var corner)
+        ?corner:ElbowCorner(part,a,b);
 
     public static PipelineTopology Build(PipelineSnapshot snapshot,IReadOnlySet<string>? cappedVentDrainPipes=null)
     {
         var nodes=new List<Node>();var edges=new List<Edge>();var sets=new DisjointSets();var keys=new Dictionary<PortKey,int>(PortKeyComparer.Instance);
+        var nominalRightElbows=new List<(Part Part,Port First,Port Second,int Center)>();
         var supportHandles=snapshot.Parts.Where(part=>BomCategories.Classify(part)==BomCategory.Supports)
             .Select(part=>part.Handle).ToHashSet(StringComparer.Ordinal);
         var supportPorts=new HashSet<PortKey>();
@@ -91,6 +99,9 @@ internal sealed class PipelineTopology
                 {
                     int center=NodeAt(corner.Value,RouteNodeKind.Axis,p.Handle);
                     foreach(var end in ends)EdgeBetween(Id(end),center,p.Handle,kind);
+                    if(p.CatalogClass=="Elbow"&&ends.Length==2&&double.TryParse(p.Properties.GetValueOrDefault("PathAngle"),
+                        System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out double angle)&&angle==90)
+                        nominalRightElbows.Add((p,ends[0],ends[1],center));
                     foreach(var port in p.Ports.Except(ends))
                         if(supportPorts.Contains(new(p.Handle,port.Name)))
                             sets.Join(center,Id(port));
@@ -140,7 +151,42 @@ internal sealed class PipelineTopology
                 if(supportHandles.Contains(c.FirstHandle))sets.Join(b,a);
                 else sets.Join(a,b);
             }
-        return new(nodes.ToArray(),edges.ToArray(),Enumerable.Range(0,nodes.Count).Select(sets.Find).ToArray(),
-            cappedVentDrainPipes??VentDrainPipePolicy.Find(snapshot));
+        var roots=Enumerable.Range(0,nodes.Count).Select(sets.Find).ToArray();
+        var connectedElbowCorners=new Dictionary<string,ModelPoint>(StringComparer.OrdinalIgnoreCase);
+        if(nominalRightElbows.Count>0)
+        {
+            var pipeAxes=edges.Where(edge=>edge.Kind==ComponentKind.Pipe)
+                .SelectMany(edge=>new[]{(Near:edge.A,Far:edge.B),(Near:edge.B,Far:edge.A)})
+                .ToLookup(pair=>roots[pair.Near]);
+            ModelPoint? ConnectedAxis(Part elbow,Port port)
+            {
+                var axes=pipeAxes[roots[keys[new(elbow.Handle,port.Name)]]].Take(2).ToArray();
+                if(axes.Length!=1)return null;
+                var (near,far)=axes[0];
+                if(port.Position.DistanceTo(nodes[near].Point)>.01)return null;
+                var axis=Unit(Sub(nodes[far].Point,nodes[near].Point));
+                return Dot(axis,Unit(port.Direction))>=Math.Cos(2*Math.PI/180)?axis:null;
+            }
+            foreach(var (elbow,first,second,center) in nominalRightElbows)
+            {
+                if(ConnectedAxis(elbow,first) is not {} u||ConnectedAxis(elbow,second) is not {} v||
+                    Math.Abs(Dot(u,v))>Math.Sin(.01*Math.PI/180))continue;
+                var w=Sub(first.Position,second.Position);double uv=Dot(u,v),uw=Dot(u,w),vw=Dot(v,w);
+                double denominator=1-uv*uv;
+                double a=(uv*vw-uw)/denominator,b=(vw-uv*uw)/denominator;
+                if(a>=-.01||b>=-.01)continue;
+                var p=Add(first.Position,Mul(u,a));var q=Add(second.Position,Mul(v,b));
+                // Some Plant elbows rotate both port directions to connect even when the pipe axes are square.
+                // Use their verified intersection for the schematic while preserving the physical weld positions.
+                if(p.DistanceTo(q)>.01)continue;
+                var corner=Mul(Add(p,q),.5);
+                nodes[center]=nodes[center] with{Point=corner};
+                connectedElbowCorners.Add(elbow.Handle,corner);
+            }
+        }
+        var ventDrainHostAxes=new Dictionary<string,ModelPoint>(StringComparer.OrdinalIgnoreCase);
+        var localVentDrainPipes=VentDrainPipePolicy.Find(snapshot,ventDrainHostAxes);
+        return new(nodes.ToArray(),edges.ToArray(),roots,
+            cappedVentDrainPipes??localVentDrainPipes,connectedElbowCorners,ventDrainHostAxes);
     }
 }

@@ -22,6 +22,8 @@ internal static class ElevationNotation
         {
             SheetPoint At(ModelPoint point,string source)=>projectSource is null?project(point):projectSource(point,source);
             var node=level.First().Node;var anchor=At(node.Point,node.Source);
+            if(labels.Any(label=>label.LocalLink?.Elevation is {} elevation&&Math.Abs(elevation-node.Point.Z)<.01&&
+                label.Anchor is {} transition&&Math.Abs(transition.X-anchor.X)<.01&&Math.Abs(transition.Y-anchor.Y)<.01))continue;
             labels.Add(new(node.Source,"elevation",anchor,Format(node.Point.Z),Anchor:anchor));
         }
     }

@@ -5,7 +5,7 @@ internal static class VentDrainPipePolicy
     public const double MaxPaperLength=20;
     const double MaxVerticalModelLength=200;
 
-    public static HashSet<string> Find(PipelineSnapshot snapshot)
+    public static HashSet<string> Find(PipelineSnapshot snapshot,Dictionary<string,ModelPoint>? hostAxes=null)
     {
         var comparer=StringComparer.OrdinalIgnoreCase;
         var capped=new HashSet<string>(comparer);
@@ -30,14 +30,31 @@ internal static class VentDrainPipePolicy
         {
             bool vertical=IsVertical(ports);
             if(vertical&&ports[0].Position.DistanceTo(ports[1].Position)>MaxVerticalModelLength)continue;
-            if(adjacency[pipe.Handle].All(link=>IsPipeEnd(link.Port)||
-                (parts.TryGetValue(link.Other,out var attachment)&&BomCategories.Classify(attachment)==BomCategory.Supports))&&
-                Enumerable.Range(0,2).Any(end=>(vertical||StartsAtSideBranch(pipe.Handle,ports[1-end].Name))&&
-                    EndsInValve(pipe.Handle,ports[end].Name)))capped.Add(pipe.Handle);
+            if(adjacency[pipe.Handle].Any(link=>!IsPipeEnd(link.Port)&&
+                (!parts.TryGetValue(link.Other,out var attachment)||BomCategories.Classify(attachment)!=BomCategory.Supports)))continue;
+            for(int end=0;end<2;end++)
+            {
+                if(!EndsInValve(pipe.Handle,ports[end].Name))continue;
+                var host=vertical&&hostAxes is null?null:FindSideHost(pipe.Handle,ports[1-end].Name);
+                if(!vertical&&host is null)continue;
+                capped.Add(pipe.Handle);
+                if(vertical&&hostAxes is not null&&host is {} branch)
+                {
+                    var run=branch.Part.Ports.Where(port=>IsPipeEnd(port.Name)||
+                        (branch.Part.Component==ComponentKind.Tee&&port.Name.StartsWith("S",StringComparison.OrdinalIgnoreCase)))
+                        .Where(port=>!comparer.Equals(port.Name,branch.Port)).ToArray();
+                    if(run.Length==2)
+                    {
+                        var a=run[0].Position;var b=run[1].Position;
+                        hostAxes[pipe.Handle]=new(b.X-a.X,b.Y-a.Y,b.Z-a.Z);
+                    }
+                }
+                break;
+            }
         }
         return capped;
 
-        bool StartsAtSideBranch(string pipe,string end)
+        (Part Part,string Port)? FindSideHost(string pipe,string end)
         {
             var pending=new Queue<(string Handle,string Port)>(adjacency[pipe]
                 .Where(link=>comparer.Equals(link.Port,end)).Select(link=>(link.Other,link.OtherPort)));
@@ -45,8 +62,8 @@ internal static class VentDrainPipePolicy
             while(pending.TryDequeue(out var current))
             {
                 if(!seen.Add(current.Handle)||!parts.TryGetValue(current.Handle,out var part))continue;
-                if(part.Component==ComponentKind.Pipe&&!IsPipeEnd(current.Port))return true;
-                if(part.Component==ComponentKind.Tee&&IsTeeBranch(part,current.Port))return true;
+                if(part.Component==ComponentKind.Pipe&&!IsPipeEnd(current.Port)||
+                   part.Component==ComponentKind.Tee&&IsTeeBranch(part,current.Port))return (part,current.Port);
                 if(part.Component==ComponentKind.Reducer&&IsPipeEnd(current.Port)&&
                    part.Ports.Count(port=>IsPipeEnd(port.Name))==2)
                 {
@@ -59,7 +76,7 @@ internal static class VentDrainPipePolicy
                     foreach(var link in adjacency[current.Handle])
                         if(!seen.Contains(link.Other))pending.Enqueue((link.Other,link.OtherPort));
             }
-            return false;
+            return null;
         }
 
         bool EndsInValve(string pipe,string end)

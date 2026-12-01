@@ -11,7 +11,7 @@ public readonly record struct AnnotationPresentation(int Priority,bool Leader=fa
         "support-type"=>new(1,Leader:true),
         "elevation"=>new(2,Leader:true,RemoteLeader:true),
         "position" or "position-group"=>new(3),
-        "continuation"=>new(4,Leader:true,RemoteLeader:true),
+        "continuation"=>new(4,Leader:true,RemoteLeader:true,MultilineLeader:true),
         _=>new(4)
     };
 }

@@ -72,6 +72,16 @@ internal static class SheetSetIntegrity
         foreach(var sheet in sheets)
         {
             if(!sheet.Scene.BomOnly&&SheetConnectivity.Components(sheet.Snapshot).Count!=1)throw new InvalidDataException("На листе "+sheet.Number+" обнаружены несвязанные фрагменты трубопровода.");
+            var depicted=sheet.Scene.Strokes.Where(stroke=>stroke.Role is "pipe" or "elbow" or "component")
+                .Select(stroke=>stroke.SourceId).Concat((sheet.Scene.Symbols??Array.Empty<SymbolGlyph>())
+                    .Where(symbol=>!symbol.Context).Select(symbol=>symbol.SourceId)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var instrumentTags=sheet.Scene.Annotations.Where(label=>label.Role=="instrument-tag")
+                .Select(label=>label.SourceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var missing=sheet.Snapshot.Parts.Where(part=>!part.IsConnector&&!depicted.Contains(part.Handle)&&
+                !(sheet.Scene.InstrumentCalloutsOnly&&BomCategories.Classify(part)==BomCategory.Instruments&&instrumentTags.Contains(part.Handle)))
+                .Select(part=>part.Handle).ToArray();
+            if(missing.Length>0)
+                throw new InvalidDataException($"Лист {sheet.Number}: отсутствует графика деталей {string.Join(", ",missing)}.");
             var points=sheet.Scene.Strokes.SelectMany(s=>s.Points).Concat(sheet.Scene.Annotations.Select(a=>a.Position)).Concat(sheet.Scene.Dimensions.SelectMany(d=>new[]{d.Start,d.End,d.DimensionLinePoint??default,d.TextPosition??default}));
             points=points.Concat((sheet.Scene.Symbols??Array.Empty<SymbolGlyph>()).SelectMany(SymbolFootprint.Corners))
                 .Concat((sheet.Scene.Welds??Array.Empty<WeldMarker>()).Select(weld=>weld.Position))

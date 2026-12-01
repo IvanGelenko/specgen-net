@@ -4,6 +4,7 @@ public sealed record WeldMarker(string SourceId, SheetPoint Position, string Fir
 public sealed record WeldPlan(IReadOnlyList<WeldMarker> Markers,IReadOnlyList<string> Warnings);
 public static class WeldPlanner
 {
+    public const string NativeWeldProperty="IsoHasWeldSubPart";
     static bool Weldable(string end)=>end.Trim().ToUpperInvariant() is "PL" or "BV";
     static string EndCondition(Part part,Port port)
     {
@@ -21,7 +22,7 @@ public static class WeldPlanner
         var parts=snapshot.Parts.ToDictionary(p=>p.Handle,StringComparer.OrdinalIgnoreCase);
         var markers=new List<WeldMarker>();var warnings=new List<string>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool IsJoint(Part p)=>p.IsConnector;
-        void Candidate(string source,string ah,string ap,string bh,string bp)
+        void Candidate(string source,string ah,string ap,string bh,string bp,bool nativeWeld=false)
         {
             if(!parts.TryGetValue(ah,out var a)||!parts.TryGetValue(bh,out var b))return;
             if(BomCategories.Classify(a)==BomCategory.Supports||BomCategories.Classify(b)==BomCategory.Supports)return;
@@ -29,9 +30,10 @@ public static class WeldPlanner
             var pa=a.Ports.FirstOrDefault(p=>p.Name==ap);var pb=b.Ports.FirstOrDefault(p=>p.Name==bp);
             if(pa is null||pb is null){warnings.Add($"{source}: cannot read weld endpoints");return;}
             string ea=EndCondition(a,pa),eb=EndCondition(b,pb);
-            if(ea.Length==0||eb.Length==0){warnings.Add($"{source}: missing per-port end condition at {ah}:{ap}/{bh}:{bp}; weld not guessed");return;}
-            bool butt=Weldable(ea)&&Weldable(eb);
-            bool tap=(ea=="TAP"&&Weldable(eb))||(eb=="TAP"&&Weldable(ea));
+            if(!nativeWeld&&(ea.Length==0||eb.Length==0)){warnings.Add($"{source}: missing per-port end condition at {ah}:{ap}/{bh}:{bp}; weld not guessed");return;}
+            bool Compatible(string end)=>Weldable(end)||(nativeWeld&&end.Length==0);
+            bool butt=Compatible(ea)&&Compatible(eb);
+            bool tap=(ea=="TAP"&&Compatible(eb))||(eb=="TAP"&&Compatible(ea));
             if(!butt&&!tap)return;
             if(pa.Position.DistanceTo(pb.Position)>1){warnings.Add($"{source}: welded ports are not coincident; weld not drawn");return;}
             var key=string.Join("|",new[]{ah+":"+ap,bh+":"+bp}.OrderBy(x=>x,StringComparer.OrdinalIgnoreCase));
@@ -62,7 +64,8 @@ public static class WeldPlanner
                 else if(link.SecondHandle.Equals(joint.Handle,StringComparison.OrdinalIgnoreCase))neighbors.Add((link.FirstHandle,link.FirstPort));
             }
             var ends=neighbors.Where(e=>parts.TryGetValue(e.Handle,out var p)&&!IsJoint(p)).Distinct().ToArray();
-            if(ends.Length==2)Candidate(joint.Handle,ends[0].Handle,ends[0].Port,ends[1].Handle,ends[1].Port);
+            if(ends.Length==2)Candidate(joint.Handle,ends[0].Handle,ends[0].Port,ends[1].Handle,ends[1].Port,
+                joint.Properties.GetValueOrDefault(NativeWeldProperty)=="1");
             else warnings.Add($"{joint.Handle}: expected two connected physical ports, found {ends.Length}");
         }
         foreach(var link in snapshot.Connections)

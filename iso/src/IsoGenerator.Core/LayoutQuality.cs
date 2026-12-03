@@ -24,7 +24,7 @@ internal static class LayoutQuality
             Math.Pow(segment.B.X-segment.A.X,2)+Math.Pow(segment.B.Y-segment.A.Y,2)>longExtension*longExtension);
         return (DimensionRouting.PipeClearanceViolations(scene.Dimensions,scene.Strokes),DimensionRouting.FittingCrossings(scene),DimensionRouting.CrossingCount(scene.Dimensions),longExtensions,scene.NonGridPipeCount);
     }
-    public static (int Crossings,int Overlong,int Reach) Leaders(SheetScene scene)
+    public static (int NearDimensions,int Crossings,int Overlong,int Reach) Leaders(SheetScene scene)
     {
         var strokes=scene.Strokes.Where(stroke=>stroke.Role is "elevation-leader" or "elevation-shelf")
             .SelectMany(stroke=>stroke.Points.Zip(stroke.Points.Skip(1),(a,b)=>new DimensionRouting.Segment(a,b,false))).ToArray();
@@ -38,7 +38,7 @@ internal static class LayoutQuality
                 var a=label.Anchor!.Value;var b=label.LeaderKnee!.Value;
                 return Math.Sqrt(Math.Pow(a.X-b.X,2)+Math.Pow(a.Y-b.Y,2));
             }).ToArray();
-        return (crossings,reaches.Count(length=>length>30.01),
+        return (ContinuationClearance.Count(scene),crossings,reaches.Count(length=>length>30.01),
             (int)Math.Round(reaches.Sum(length=>Math.Max(0,length-20))/5));
     }
 
@@ -47,10 +47,10 @@ internal static class LayoutQuality
         return Score(first).CompareTo(Score(second));
     }
 
-    static (int Clearance,int Fittings,int LeaderCrossings,int Sheets,int Pages,int DimensionCrossings,
+    static (int Clearance,int Fittings,int LeaderClearance,int LeaderCrossings,int Sheets,int Pages,int DimensionCrossings,
         int LongExtensions,int LongLeaders,int Reach,int NonGrid,double Unused) Score(IReadOnlyList<PlannedSheet> sheets)
     {
-        int clearance=0,fittings=0,crossings=0,extensions=0,nonGrid=0,count=0,leaderCrossings=0,longLeaders=0,reach=0;
+        int clearance=0,fittings=0,crossings=0,extensions=0,nonGrid=0,count=0,leaderClearance=0,leaderCrossings=0,longLeaders=0,reach=0;
         double area=0;
         foreach(var sheet in sheets)
         {
@@ -59,6 +59,7 @@ internal static class LayoutQuality
             var leader=Leaders(sheet.Scene);
             clearance+=dimension.Clearance;
             fittings+=dimension.FittingCrossings;
+            leaderClearance+=leader.NearDimensions;
             crossings+=dimension.Crossings;
             extensions+=dimension.LongExtensions;
             nonGrid+=dimension.NonGrid;
@@ -68,6 +69,6 @@ internal static class LayoutQuality
             reach+=leader.Reach;
             area+=Footprint(sheet.Scene);
         }
-        return (clearance,fittings,leaderCrossings,count,sheets.Count,crossings,extensions,longLeaders,reach,nonGrid,-Math.Round(area));
+        return (clearance,fittings,leaderClearance,leaderCrossings,count,sheets.Count,crossings,extensions,longLeaders,reach,nonGrid,-Math.Round(area));
     }
 }

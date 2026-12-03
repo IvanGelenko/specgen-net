@@ -14,7 +14,11 @@ public static class LineViewPlanner
         Action<int>? tryingView=null,Action<int,string>? failedView=null)
     {
         var clock=Stopwatch.StartNew();
-        var views=(options.AutomaticView?AutomaticView.Rank(snapshot,token):new[]{options.QuarterTurns}).ToList();
+        bool manualBreaks=!options.IgnoreBreakPoints&&(
+            snapshot.RequiredCuts is {Count:>0}||
+            snapshot.IsoMarkers?.Any(marker=>marker.InformationType==BreakPointPreparation.BreakPointInformationType)==true);
+        var views=(options.AutomaticView?AutomaticView.Rank(snapshot,token):manualBreaks
+            ?Enumerable.Range(0,4).Select(offset=>(options.QuarterTurns+offset)%4):new[]{options.QuarterTurns}).ToList();
         if(rememberedView is int previous&&views.Remove(previous))views.Insert(0,previous);
 
         var total=TimeSpan.FromSeconds(options.Advanced.TotalViewTimeSeconds);
@@ -35,13 +39,23 @@ public static class LineViewPlanner
                     rememberedView==turn?remembered:null,saveLayout?value=>cache=value:null,
                     remaining<perView?remaining:perView,options.MinimumPipeLength,options.Advanced);
 
+                // Sheet integrity already verifies each required cut and both references for every boundary.
+                if(manualBreaks)
+                {
+                    int required=sheets.SelectMany(sheet=>sheet.Snapshot.RequiredCuts??Array.Empty<Connection>())
+                        .Select(CutPreferences.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+                    int actual=sheets.Sum(sheet=>sheet.Scene.Annotations.Count(label=>label.Role=="continuation"))/2;
+                    if(actual!=required)
+                        throw new SheetCapacityException($"Для этого ракурса нужны дополнительные разрывы ({actual-required}).");
+                }
+
                 if(best is null||LayoutQuality.Compare(sheets,best.Sheets)<0)
                 {
                     best=new(turn,sheets,cache);
                 }
                 if(!options.AutomaticView||rememberedView==turn)break;
             }
-            catch(Exception error) when(options.AutomaticView&&error is
+            catch(Exception error) when((options.AutomaticView||manualBreaks)&&error is
                 (SheetCapacityException or PlanningLimitException or LayoutProjectionException))
             {
                 string message=$"Ракурс {turn+1}: {error.Message}";
@@ -49,7 +63,8 @@ public static class LineViewPlanner
                 failedView?.Invoke(turn,message);
             }
         }
-        return best??throw new InvalidDataException("Не удалось подобрать ракурс."+
+        return best??throw new InvalidDataException((manualBreaks
+            ?"Не удалось разместить изометрию только по заданным точкам разрыва.":"Не удалось подобрать ракурс.")+
             (failures.Count==0?"":Environment.NewLine+string.Join(Environment.NewLine,failures)));
     }
 }

@@ -72,9 +72,8 @@ namespace PipingSpecPlugin.Spec
                 WeightUnit = Get("WeightUnit"),
                 // Pipe carries length under "Length" (full segment).
                 // PipeBend doesn't populate that field — its physical
-                // arc length lives in "CutLength" (verified against the
-                // ru-RU DisplayNames.xml entry "$$dn-PipeBend-CutLength").
-                // For bends use the arc length first, even if generic Length
+                // full cut length including its tails lives in "CutLength".
+                // For bends prefer CutLength, even if generic Length
                 // contains a zero placeholder. Empty fields do not block fallback.
                 Length = isBend ? FirstValue("CutLength", "Length") : FirstValue("Length", "CutLength"),
                 LinearWeight = Get("LinearWeight"),
@@ -98,7 +97,9 @@ namespace PipingSpecPlugin.Spec
                 // "$$dn-BoltSet-NumberInSet -> Количество в комплекте".
                 // Probe a few alternates too in case other part families
                 // use slightly different names.
-                Quantity = FirstValue("NumberInSet", "Quantity", "NumBolts", "BoltCount", "Count", "NumberOfBolts"),
+                Quantity = string.Equals(className?.Trim(), "BoltSet", StringComparison.OrdinalIgnoreCase)
+                    ? FirstValue("NumberInSet", "NumBolts", "BoltCount", "NumberOfBolts", "Quantity", "Count")
+                    : FirstValue("NumberInSet", "Quantity", "NumBolts", "BoltCount", "Count", "NumberOfBolts"),
                 InsulationThickness = Get("InsulationThickness"),
             };
         }

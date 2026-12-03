@@ -197,11 +197,7 @@ namespace PipingSpecPlugin.Commands
                 return;
             }
 
-            // Топология и valve-companion: считаем один раз, передаем
-            // и в picker (через facts), и в builder. Подробности — в лог.
-            var companionIds = ValveCompanionFinder.Discover(scan.records, scan.topology);
-            Trace($"Топология: {scan.topology.Count} узлов; "
-                + $"найдено ответных фланцев+прокладок+болтов: {companionIds.Count}");
+            Trace($"Топология: {scan.topology.Count} узлов.");
 
             // Diagnostic: log every PipeBend we found, its line, length,
             // and whether the topology offers a Pipe neighbour. When the
@@ -374,7 +370,6 @@ namespace PipingSpecPlugin.Commands
                 ExcludeValveCompanions = result.ExcludeValveCompanions,
                 ExcludeValvesAndInstruments = result.ExcludeValvesAndInstruments,
                 EquipmentOwnedPnPIds = scan.ownedPnPIds,
-                ValveCompanionPnPIds = companionIds,
                 DisableElementGrouping = result.DisableElementGrouping,
                 IncludePipeBendsAsPipe = result.IncludePipeBendsAsPipe,
                 Topology = scan.topology,

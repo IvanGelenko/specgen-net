@@ -23,6 +23,7 @@ public class RenderCommands
         var scene=JsonSerializer.Deserialize<SheetScene>(File.ReadAllText(input))??throw new InvalidDataException("No scene");
         using var profile=IsoAdvancedSettings.UseWorkerProfile();
         var tuning=IsoAdvancedSettings.WorkerSettings;
+        var mainLineWeight=(LineWeight)(int)Math.Round(tuning.MainLineWeight*100);
         scene=SheetComposition.Center(scene);
         string sheetNumber=Environment.GetEnvironmentVariable("ISO_SHEET_NUMBER")??"1";
         string stampSheetNumber=Environment.GetEnvironmentVariable("ISO_DOCUMENT_SHEET_NUMBER")??sheetNumber;
@@ -130,7 +131,7 @@ public class RenderCommands
             if(!reg.Has("ISOGENERATOR")){reg.UpgradeOpen();var r=new RegAppTableRecord{Name="ISOGENERATOR"};reg.Add(r);tr.AddNewlyCreatedDBObject(r,true);}
             void Add(Entity e,string layer,string source)
             {
-                e.Layer=layer;e.ColorIndex=256;e.LineWeight=layer=="ISO-GEOMETRY"?LineWeight.LineWeight050:LineWeight.LineWeight013;ms.AppendEntity(e);tr.AddNewlyCreatedDBObject(e,true);
+                e.Layer=layer;e.ColorIndex=256;e.LineWeight=layer is "ISO-GEOMETRY" or "ISO-WELD"?mainLineWeight:LineWeight.LineWeight013;ms.AppendEntity(e);tr.AddNewlyCreatedDBObject(e,true);
                 if(layer is "ISO-GEOMETRY" or "ISO-CONTEXT" or "ISO-WELD" or "ISO-DIMENSION" or "ISO-OVERALL")dimensionBreakObjects.Add(e.ObjectId);
                 using var data=SourceData(source);e.XData=data;
             }
@@ -347,6 +348,8 @@ public class RenderCommands
                     leader.SetDogleg(cluster,new Vector3d(label.Position.X>=knee.X?1:-1,0,0));
                     // MLeader.TextLocation uses the top of the MText box, unlike the DBText baseline used by the planner.
                     leader.TextLocation=Pt(new SheetPoint(label.Position.X,label.Position.Y+4.8));
+                    // TextLocation repositions the landing. Restore the knee used for collision checks.
+                    if(label.Role is "elevation" or "continuation" or "external-line" or "flange-position")leader.SetLastVertex(line,Pt(knee));
                     Add(leader,"ISO-ANNOTATION",label.SourceId);
                     leaderIds.Add(leader.ObjectId);
                     var following=multilineLeader?Array.Empty<string>():textLines.Skip(1).ToArray();
@@ -417,7 +420,7 @@ public class RenderCommands
                 foreach(var weld in scene.Welds)
                 {
                     var reference=new BlockReference(Pt(weld.Position),blockId){ScaleFactors=new Scale3d(15)};
-                    Add(reference,"ISO-WELD",weld.SourceId);reference.LineWeight=LineWeight.LineWeight050;
+                    Add(reference,"ISO-WELD",weld.SourceId);
                     var values=reference.XData.AsArray().Concat(new[]{new TypedValue(1000,"weld"),new TypedValue(1000,weld.FirstHandle+":"+weld.FirstPort),new TypedValue(1000,weld.SecondHandle+":"+weld.SecondPort),new TypedValue(1000,weld.JointType)}).ToArray();
                     reference.XData=new ResultBuffer(values);
                 }

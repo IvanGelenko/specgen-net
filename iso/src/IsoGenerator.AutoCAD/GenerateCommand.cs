@@ -17,15 +17,15 @@ public sealed class GenerateCommand
     public void Generate()=>App.DocumentManager.MdiActiveDocument?.SendStringToExecute("PSISOMETRIC ",true,false,false);
 
     // Version each contract independently so unrelated rebuilds do not discard accepted work.
-    const int LayoutVersion=53;
-    const int DrawingVersion=12;
+    const int LayoutVersion=62;
+    const int DrawingVersion=14;
     const int DocumentVersion=3;
     const int ValveKitBomVersion=1;
     static int busy;
-    public void GenerateForLine(string line,IReadOnlyCollection<string> handles,string outputDirectory,IReadOnlyDictionary<string,IReadOnlyDictionary<string,string>>? propertyHints=null,string? projectIsoDirectory=null,Action<string>? onCompleted=null,int quarterTurns=0,bool excludeFlangeHardware=false,bool ignoreBreakPoints=false,string? templatePath=null,double symbolScale=10,bool instrumentCalloutsOnly=true,bool automaticView=false,string valvesDocument="",string supportsDocument="",string stampDocument="",bool rememberLayout=false,bool recalculateLine=false,double minimumPipeLength=10,IsoAdvancedSettings? advancedSettings=null) =>
+    public void GenerateForLine(string line,IReadOnlyCollection<string> handles,string outputDirectory,IReadOnlyDictionary<string,IReadOnlyDictionary<string,string>>? propertyHints=null,string? projectIsoDirectory=null,Action<string>? onCompleted=null,int quarterTurns=0,bool excludeFlangeHardware=false,bool ignoreBreakPoints=false,string? templatePath=null,double symbolScale=10,bool instrumentCalloutsOnly=true,bool automaticView=false,string valvesDocument="",string supportsDocument="",string stampDocument="",bool rememberLayout=false,bool recalculateLine=false,double minimumPipeLength=10,IsoAdvancedSettings? advancedSettings=null,bool createDiagnostics=false) =>
         GenerateForLines(new[]{new LineRequest(line,handles,propertyHints,rememberLayout)},outputDirectory,projectIsoDirectory,onCompleted,
             quarterTurns,excludeFlangeHardware,ignoreBreakPoints,templatePath,symbolScale,instrumentCalloutsOnly,automaticView,
-            valvesDocument,supportsDocument,stampDocument,recalculateLine,minimumPipeLength,advancedSettings);
+            valvesDocument,supportsDocument,stampDocument,recalculateLine,minimumPipeLength,advancedSettings,createDiagnostics:createDiagnostics);
 
 
     public sealed record LineRequest(string Line,IReadOnlyCollection<string> Handles,
@@ -49,15 +49,66 @@ public sealed class GenerateCommand
         Action<string>? onCompleted=null,int quarterTurns=0,bool excludeFlangeHardware=false,bool ignoreBreakPoints=false,
         string? templatePath=null,double symbolScale=10,bool instrumentCalloutsOnly=true,bool automaticView=false,
         string valvesDocument="",string supportsDocument="",string stampDocument="",bool recalculateLine=false,
-        double minimumPipeLength=10,IsoAdvancedSettings? advancedSettings=null,IsometricReportDetails? report=null,IReadOnlyDictionary<string,string>? drawingLines=null)
+        double minimumPipeLength=10,IsoAdvancedSettings? advancedSettings=null,IsometricReportDetails? report=null,IReadOnlyDictionary<string,string>? drawingLines=null,
+        bool createDiagnostics=false)
     {
         var doc=App.DocumentManager.MdiActiveDocument;if(doc is null)return;
         if(Interlocked.CompareExchange(ref busy,1,0)!=0){System.Windows.Forms.MessageBox.Show("Создание изометрии уже выполняется. Дождитесь завершения или отмените его в окне прогресса.","Изометрии");return;}
         IsoProgressWindow? view=null;string job="";
         IDisposable? jobLease=null;
+        IsoDiagnosticRun? diagnostics=null;
+        void OpenJob()
+        {
+            job=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"IsoGenerator","Jobs",Guid.NewGuid().ToString("N"));
+            jobLease=IsoJobRetention.Begin(job,prune:true);
+        }
+        void ReportStage(string stage,string detail,int completed=0,int total=0)
+        {
+            diagnostics?.Record("progress",new{stage,detail,completed,total});
+            view?.Report(stage,detail,completed,total);
+        }
+        void Finish(string title,string detail,string status,bool success=false,string? folder=null,System.Exception? error=null)
+        {
+            string? diagnosticPath=null;
+            if(diagnostics is not null)
+            {
+                try
+                {
+                    diagnosticPath=diagnostics.Complete(status,error);
+                    detail+="\nДиагностический архив: "+diagnosticPath;
+                }
+                catch(System.Exception ex) when(ex is IOException or UnauthorizedAccessException)
+                {
+                    diagnosticPath=job;
+                    detail+="\nНе удалось сохранить диагностический архив: "+ex.Message+"\nРабочая папка: "+job;
+                }
+            }
+            if(view is not null)view.Finish(title,detail,success,folder,diagnosticPath);
+            else if(status!="cancelled"||diagnosticPath is not null)
+                System.Windows.Forms.MessageBox.Show(detail,"Изометрии");
+        }
         var dispatcher=System.Windows.Threading.Dispatcher.CurrentDispatcher;
         try
         {
+            if(createDiagnostics)
+            {
+                OpenJob();
+                diagnostics=new IsoDiagnosticRun(job);
+                diagnostics.Record("start",new
+                {
+                    schemaVersion=1,sourceDrawing=doc.Name,outputDirectory,projectIsoDirectory,
+                    lines=lines.Select(line=>new{line.Line,selectedHandles=line.Handles.Count,line.RememberLayout,line.ManualQuarterTurns}).ToArray(),
+                    quarterTurns,automaticView,ignoreBreakPoints,excludeFlangeHardware,instrumentCalloutsOnly,
+                    symbolScale,minimumPipeLength,advancedSettings,templatePath,recalculateLine,
+                    autoCad=App.Version.ToString(),runtime=Environment.Version.ToString(),os=Environment.OSVersion.VersionString,
+                    components=AppDomain.CurrentDomain.GetAssemblies().Where(component=>component.GetName().Name is "PipingSpecPlugin" or
+                        "IsoGenerator" or "IsoGenerator.Core" or "IsoGenerator.Publishing")
+                        .Select(component=>new{assembly=component.GetName().Name,version=component.GetName().Version?.ToString(),
+                            build=component.ManifestModule.ModuleVersionId}).ToArray(),
+                    LayoutVersion,DrawingVersion,DocumentVersion
+                });
+                doc.Editor.WriteMessage("\n[Изометрия] Активная диагностика: "+job+"\n");
+            }
             if(lines.Count==0)throw new InvalidDataException("Выберите хотя бы одну линию.");
             if(lines.FirstOrDefault(line=>line.ManualQuarterTurns is <0 or >3) is {} invalidView)
                 throw new InvalidDataException($"Недопустимый ракурс линии {invalidView.Line}.");
@@ -68,6 +119,7 @@ public sealed class GenerateCommand
                 ?DrawingFileNames.LineStem(lines[0].Line):DrawingFileNames.DocumentStem(stampDocument);
             string publication=lines.Count==1?lines[0].Line:$"{lines.Count} линий · {pdfStem}";
             view=IsoProgressWindow.Start(publication,App.MainWindow.Handle);var token=view.Token;
+            if(diagnostics is not null)ReportStage("Подготовка выпуска","Проверка параметров, шаблона и устройства PDF…");
             advancedSettings??=new IsoAdvancedSettings();advancedSettings.Validate();
             if(double.TryParse(Environment.GetEnvironmentVariable("ISO_PIPE_GAP_LENGTH"),System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture,out double gap)&&double.IsFinite(gap)&&gap>0)
@@ -78,6 +130,7 @@ public sealed class GenerateCommand
             if(!double.IsFinite(symbolScale)||symbolScale<=0)throw new InvalidDataException("Масштаб элементов должен быть положительным числом.");
             if(string.IsNullOrWhiteSpace(templatePath)||!File.Exists(templatePath))throw new FileNotFoundException("Выберите существующую локальную копию шаблона изометрии.",templatePath);
             templatePath=Path.GetFullPath(templatePath);
+            diagnostics?.Record("template-validation",new{templatePath});
             using(var templateDb=new Database(false,true))
             {
                 templateDb.ReadDwgFile(templatePath,FileOpenMode.OpenForReadAndAllShare,true,null);templateDb.CloseInput(true);
@@ -86,14 +139,16 @@ public sealed class GenerateCommand
                 var blocks=(BlockTable)templateTr.GetObject(templateDb.BlockTableId,OpenMode.ForRead);
                 if(!blocks.Has("Рамка_А2г"))throw new InvalidDataException("Выбрана другая структура шаблона. Укажите локальную копию шаблона изометрии SpecGen А2.");
             }
+            diagnostics?.Record("pdf-device-validation");
             _=IsoEnvironmentChecks.PdfDevice();
             if(string.IsNullOrWhiteSpace(projectIsoDirectory))throw new InvalidOperationException("Не определена папка Isometric активного проекта.");
             string folder=Path.GetFullPath(outputDirectory);
             // The Core Console must receive local script and working DWG paths.
-            job=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"IsoGenerator","Jobs",Guid.NewGuid().ToString("N"));
-            jobLease=IsoJobRetention.Begin(job,prune:true);
+            if(jobLease is null)OpenJob();
+            diagnostics?.Record("inputs",new{folder,templatePath,projectIsoDirectory,advancedSettings});
             if(report is not null)
             {
+                diagnostics?.Record("report-templates",new{report.TitleTemplate,report.ContentsTemplate});
                 string titleSource=Path.Combine(job,"title-template.docx"),contentsSource=Path.Combine(job,"contents-template.docx");
                 File.Copy(report.TitleTemplate,titleSource);
                 File.Copy(report.ContentsTemplate,contentsSource);
@@ -102,6 +157,7 @@ public sealed class GenerateCommand
                 report=report with{TitleTemplate=titleSource,ContentsTemplate=contentsSource};
                 IsometricDocumentTemplates.ValidateContents(report,stampDocument);
             }
+            diagnostics?.Record("symbol-library-copy",new{projectIsoDirectory});
             string library=Path.Combine(job,"IsoSymbolStyles.dwg"),mapping=Path.Combine(job,"IsoSkeyAcadBlockMap.xml");
             File.Copy(Path.Combine(projectIsoDirectory,"IsoSymbolStyles.dwg"),library);
             File.Copy(Path.Combine(projectIsoDirectory,"IsoSkeyAcadBlockMap.xml"),mapping);
@@ -113,17 +169,20 @@ public sealed class GenerateCommand
                 string line=request.Line;
                 string lineJob=lines.Count==1?job:Path.Combine(job,$"line-{captured.Count+1:00}");
                 Directory.CreateDirectory(lineJob);
+                diagnostics?.Record("capture-begin",new{line,partsToRead=request.Handles.Count});
                 var snapshot=PlantSnapshotReader.Capture(doc.Database,doc.Name,ObjectId.Null,line,request.Handles,request.PropertyHints,
                     drawingLines:drawingLines,ignoreBreakPoints:ignoreBreakPoints,cancellationToken:token,
-                    report:count=>view.Report("Этап 1 из 6 — чтение модели",$"{line} · прочитано объектов: {count}"));
+                    report:count=>ReportStage("Этап 1 из 6 — чтение модели",$"{line} · прочитано объектов: {count}"));
                 File.WriteAllText(Path.Combine(lineJob,"snapshot.json"),JsonSerializer.Serialize(snapshot,new JsonSerializerOptions{WriteIndented=true}));
                 var options=LayoutOptions(request);
                 File.WriteAllText(Path.Combine(lineJob,"run-settings.json"),JsonSerializer.Serialize(new{line,quarterTurns=options.QuarterTurns,automaticView=options.AutomaticView,excludeFlangeHardware,ignoreBreakPoints,instrumentCalloutsOnly,templatePath,symbolScale,minimumPipeLength,advancedSettings,valvesDocument,supportsDocument,stampDocument,startedUtc=DateTimeOffset.UtcNow,sourceDrawing=snapshot.SourceDrawing,sourceObjects=snapshot.Parts.Count},new JsonSerializerOptions{WriteIndented=true}));
+                diagnostics?.Record("snapshot",new{line,parts=snapshot.Parts.Count,connections=snapshot.Connections.Count,
+                    markers=snapshot.IsoMarkers?.Count,warnings=snapshot.Warnings.Count});
                 captured.Add(new(request,snapshot,lineJob));
             }
             token.ThrowIfCancellationRequested();
-            view.Report("Этап 2 из 6 — подготовка обозначений","Чтение библиотеки символов проекта…");
-            var catalog=SymbolCatalogCommands.Read(library,token,count=>view.Report("Этап 2 из 6 — подготовка обозначений",$"Прочитано блоков: {count}")) with{SymbolScale=symbolScale,Style=null};
+            ReportStage("Этап 2 из 6 — подготовка обозначений","Чтение библиотеки символов проекта…");
+            var catalog=SymbolCatalogCommands.Read(library,token,count=>ReportStage("Этап 2 из 6 — подготовка обозначений",$"Прочитано блоков: {count}")) with{SymbolScale=symbolScale,Style=null};
             File.WriteAllText(Path.Combine(job,"symbols.json"),JsonSerializer.Serialize(catalog));
             string mappingXml=File.ReadAllText(mapping);
             string mappingHash=RememberedIsoOutput.HashFile(mapping);
@@ -131,9 +190,12 @@ public sealed class GenerateCommand
             string assembly=typeof(GenerateCommand).Assembly.Location;
             string engine=Path.Combine(Path.GetDirectoryName(Process.GetCurrentProcess().MainModule!.FileName)!,"accoreconsole.exe");
             if(!File.Exists(engine))throw new FileNotFoundException("Не найден AutoCAD Core Console",engine);
+            diagnostics?.Record("workers",new{engine,engineVersion=FileVersionInfo.GetVersionInfo(engine).FileVersion,
+                libraryHash=diagnostics is null?null:RememberedIsoOutput.HashFile(library),mappingHash,
+                templateHash=diagnostics is null?null:RememberedIsoOutput.HashFile(jobTemplate)});
             var progress=view;
             void Report(string stage,string line,string detail,int completed=0,int total=0)=>
-                progress.Report(stage,$"{line} · {detail}",completed,total);
+                ReportStage(stage,$"{line} · {detail}",completed,total);
 
             PlannedLine Plan(CapturedLine input,ArchivedLayoutOptions? archived=null)
             {
@@ -174,13 +236,20 @@ public sealed class GenerateCommand
                 string renderKey=JsonSerializer.Serialize(new{DrawingVersion,valvesDocument,supportsDocument,stampDocument});
                 var previous=rememberLayout&&!recalculateLine?RememberedIsoOutput.Read(snapshot.SourceDrawing,line):null;
                 if(previous?.LayoutKey!=layoutKey)previous=null;
+                diagnostics?.Record("planning-input",new{line,options,hasRememberedLayout=previous is not null});
                 var result=LineViewPlanner.Plan(snapshot,lineMap,options,previous?.Layout,previous?.QuarterTurns,rememberLayout,
                     token,observer,turn=>Report("Подбор ракурса",line,$"Проверяется ракурс {turn+1}."),
                     (_,message)=>File.AppendAllLines(Path.Combine(lineJob,"view-failures.log"),new[]{message}));
                 var sheets=result.Sheets;
+                diagnostics?.RecordLayout(lineJob,new{line,result.QuarterTurns,plan=sheets.Select(sheet=>new{sheet.Number,sheet.Total,sheet.Scene})});
+                diagnostics?.Record("planning-result",new{line,result.QuarterTurns,sheets=sheets.Count,
+                    diagrams=sheets.Count(sheet=>!sheet.Scene.BomOnly)});
                 File.WriteAllText(Path.Combine(lineJob,"view-selection.json"),JsonSerializer.Serialize(new{automaticView=options.AutomaticView,quarterTurns=result.QuarterTurns}));
                 token.ThrowIfCancellationRequested();
-                var warnings=captureWarnings.Concat(sheets.SelectMany(sheet=>sheet.Scene.Warnings))
+                var viewWarnings=!options.AutomaticView&&result.QuarterTurns!=options.QuarterTurns
+                    ?new[]{"Подобран другой ракурс, чтобы сохранить заданные точки разрыва без дополнительных."}
+                    :Array.Empty<string>();
+                var warnings=captureWarnings.Concat(viewWarnings).Concat(sheets.SelectMany(sheet=>sheet.Scene.Warnings))
                     .Where(warning=>!warning.StartsWith("Schematic layout:",StringComparison.Ordinal)&&
                                     !warning.StartsWith("CONTROL PREVIEW:",StringComparison.Ordinal))
                     .Distinct(StringComparer.Ordinal).ToArray();
@@ -248,8 +317,10 @@ public sealed class GenerateCommand
                     start.Environment["ISO_SUPPORTS_DOCUMENT"]=supportsDocument;
                     start.Environment["ISO_STAMP_DOCUMENT"]=stampDocument;
                     advancedSettings.SetWorkerProfile(start.Environment);
+                    diagnostics?.Record("native-worker-start",new{line,sheet=i+1,work,timeoutSeconds=advancedSettings.RenderTimeoutSeconds});
                     await NativeIsoWorker.Run(start,TimeSpan.FromSeconds(advancedSettings.RenderTimeoutSeconds),
                         $"выпуск листа {i+1}",token,drawing,pdf);
+                    diagnostics?.Record("native-worker-finish",new{line,sheet=i+1});
                     Report("Этап 4 из 6 — выпуск листов",line,$"Готово листов: {i+1} из {sheets.Count}",i+1,sheets.Count);
                 }
                 var preparedPages=drawings.Select((drawing,i)=>cached[i]??new RememberedIsoOutput.Page(
@@ -331,16 +402,18 @@ public sealed class GenerateCommand
                        OutputSetPublisher.IsCurrent(names.Pdf,PublicationKey(),names.Drawings.Append(names.Pdf).Concat(names.Documents)
                            .Concat(report is null?Array.Empty<string>():new[]{ArchivePath(names.Pdf)}).ToArray()))
                     {
-                        progress.Finish("Комплект актуален",$"Все {sheetCounts.Sum(line=>line.Sheets)} листов совпадают с сохранённым выпуском.",true,folder);
+                        Finish("Комплект актуален",$"Все {sheetCounts.Sum(line=>line.Sheets)} листов совпадают с сохранённым выпуском.",
+                            "up-to-date",true,folder);
                         return;
                     }
                     if(Conflicts())
                     {
                         var saved=ReadAppendArchive(names.Pdf);
                         bool reuseArchivedLayout=saved?.CanReuseLayout(LayoutVersion,mappingHash,excludeFlangeHardware,ValveKitBomVersion)==true;
-                        progress.Report("Выбор сохранения",saved is null?"Файлы уже существуют. Выберите замену или новый индекс.":
+                        ReportStage("Выбор сохранения",saved is null?"Файлы уже существуют. Выберите замену или новый индекс.":
                             "Файлы уже существуют. Можно добавить линии с пересчётом содержания.");
                         var choice=await progress.ChooseOutput(folder,saved is not null,rebuildArchived:!reuseArchivedLayout);
+                        diagnostics?.Record("output-choice",new{choice=choice.ToString(),names.Pdf,reuseArchivedLayout});
                         if(choice==System.Windows.Forms.DialogResult.Yes)overwrite=true;
                         else if(choice==System.Windows.Forms.DialogResult.No)names=IndexedNames();
                         else if(choice==System.Windows.Forms.DialogResult.Retry&&saved is not null)
@@ -391,7 +464,7 @@ public sealed class GenerateCommand
                     IReadOnlyDictionary<string,IReadOnlyList<DocumentDrawing>>? document=null;
                     if(report is not null)
                     {
-                        progress.Report("Подготовка содержания","Определяем сквозные номера листов…");
+                        ReportStage("Подготовка содержания","Определяем сквозные номера листов…");
                         front=await IsometricReport.RenderInWorker(report,stampDocument,planned.SelectMany(line=>line.Titles).ToArray(),
                             job,TimeSpan.FromSeconds(Math.Max(60,advancedSettings.RenderTimeoutSeconds)),token);
                         document=DocumentDrawingPlan.Build(planned.Select(line=>(line.Input.Request.Line,line.Sheets)).ToArray(),
@@ -409,7 +482,7 @@ public sealed class GenerateCommand
                     var pages=prepared.SelectMany(line=>line.Pages).ToArray();
                     bool ReusePublishedDrawing(int i)=>RememberedIsoOutput.Matches(names.Drawings[i],pages[i].DrawingHash);
                     token.ThrowIfCancellationRequested();
-                    progress.Report("Этап 5 из 6 — общий PDF",$"Объединение {pages.Length} страниц…");
+                    ReportStage("Этап 5 из 6 — общий PDF",$"Объединение {pages.Length} страниц…");
                     string merged=Path.Combine(job,"merged.pdf");
                     var drawingPdfs=pages.Select(page=>page.Pdf).ToArray();
                     string[] stagedDocuments=Array.Empty<string>();
@@ -447,6 +520,7 @@ public sealed class GenerateCommand
                         stagedDocuments=new[]{front.TitleDocx,front.ContentsDocx,archiveStage};
                     }
                     token.ThrowIfCancellationRequested();
+                    diagnostics?.Record("publication-begin",new{names.Pdf,drawings=names.Drawings.Length,overwrite});
                     await progress.BeginPublication();
                     Directory.CreateDirectory(folder);
                     while(true)
@@ -465,7 +539,7 @@ public sealed class GenerateCommand
                         }
                         catch(OutputOwnershipConflictException ex) when(appendPdfHash is null)
                         {
-                            progress.Report("Сохранение с новым индексом",ex.Message);
+                            ReportStage("Сохранение с новым индексом",ex.Message);
                             names=IndexedNames();overwrite=false;
                         }
                         catch(System.Exception ex) when(appendPdfHash is null&&ex is (IOException or UnauthorizedAccessException))
@@ -498,24 +572,32 @@ public sealed class GenerateCommand
                             catch(UnauthorizedAccessException){}
                         }
                     }
-                    progress.Finish("Изометрии созданы",$"Линий: {prepared.Count}. Листов: {pages.Length}. Использовано готовых листов: {prepared.Sum(line=>line.Reused)}.\n"+
+                    Finish("Изометрии созданы",$"Линий: {prepared.Count}. Листов: {pages.Length}. Использовано готовых листов: {prepared.Sum(line=>line.Reused)}.\n"+
                         names.Pdf+(names.Documents.Length>0?"\nТитульный лист и содержание сохранены в DOCX.":"")+
                         (unmatchedPdfPages>0?$"\nНе удалось сопоставить страницы старого PDF ({unmatchedPdfPages}). Исходные страницы доступны в резервной копии: "+
                             Path.Combine(job,"previous-output"):"")+
-                        (warnings>0?$"\nПредупреждений: {warnings}. Диагностика: "+job:""),true,folder);
+                        (warnings>0?$"\nПредупреждений: {warnings}. Диагностика: "+job:""),"success",true,folder);
                     _=dispatcher.BeginInvoke(new Action(()=>{try{onCompleted?.Invoke(folder);doc.Editor.WriteMessage($"\n[Изометрия] Готово. Листов: {pages.Length}. PDF: {names.Pdf}\n");}catch(System.Exception){}}));
                 }
-                catch(OperationCanceledException){progress.Finish("Создание отменено","Итоговые файлы не изменены. Промежуточные данные сохранены для диагностики.");}
-                catch(System.Exception ex){WriteFailure(job,ex);progress.Finish("Не удалось создать изометрии",ex.Message+"\nДиагностика: "+job,false,job);}
+                catch(OperationCanceledException ex){Finish("Создание отменено","Итоговые файлы не изменены. Промежуточные данные сохранены для диагностики.","cancelled",error:ex);}
+                catch(System.Exception ex){WriteFailure(job,ex);Finish("Не удалось создать изометрии",ex.Message+"\nДиагностика: "+job,"failed",folder:job,error:ex);}
                 finally{jobLease?.Dispose();Interlocked.Exchange(ref busy,0);}
             });
         }
-        catch(OperationCanceledException){jobLease?.Dispose();Interlocked.Exchange(ref busy,0);view?.Finish("Создание отменено","Итоговые файлы не изменены.");}
+        catch(OperationCanceledException ex)
+        {
+            try{Finish("Создание отменено","Итоговые файлы не изменены.","cancelled",error:ex);}
+            finally{jobLease?.Dispose();Interlocked.Exchange(ref busy,0);}
+        }
         catch(System.Exception ex)
         {
-            jobLease?.Dispose();Interlocked.Exchange(ref busy,0);WriteFailure(job,ex);
-            if(view is not null)view.Finish("Не удалось создать изометрии",ex.Message+(job.Length>0?"\nДиагностика: "+job:""),false,Directory.Exists(job)?job:null);
-            else System.Windows.Forms.MessageBox.Show(ex.Message,"Изометрии");
+            try
+            {
+                WriteFailure(job,ex);
+                Finish("Не удалось создать изометрии",ex.Message+(job.Length>0?"\nДиагностика: "+job:""),"failed",
+                    folder:Directory.Exists(job)?job:null,error:ex);
+            }
+            finally{jobLease?.Dispose();Interlocked.Exchange(ref busy,0);}
         }
     }
     static string SceneFingerprint(SheetScene scene)=>Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(

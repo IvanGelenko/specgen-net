@@ -16,7 +16,7 @@ internal sealed class IsometricDialog : Form
 {
     readonly IReadOnlyList<IsometricLineChoice> lines;
     readonly string drawingPath;
-    readonly CheckBox recalculateLine=new();
+    readonly CheckBox recalculateLine=new(),createDiagnostics=new();
     readonly HashSet<string> checkedLines=new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string,bool> rememberedChoices=new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> savedLayouts=new(StringComparer.OrdinalIgnoreCase);
@@ -26,6 +26,7 @@ internal sealed class IsometricDialog : Form
     public bool RememberLayout(string line)=>rememberedChoices.GetValueOrDefault(line);
     public IReadOnlyList<string> SelectedLines=>lines.Where(line=>checkedLines.Contains(line.Key)).Select(line=>line.Key).ToArray();
     public bool RecalculateLine=>recalculateLine.Checked;
+    public bool CreateDiagnostics=>createDiagnostics.Checked;
     readonly TextBox filter=new(),folder=new();
     readonly DataGridView list=new();
     const int GenerateColumn=0,ViewColumn=5,RememberColumn=6;
@@ -338,6 +339,9 @@ internal sealed class IsometricDialog : Form
             advanced.Margin=new Padding(0,12,0,4);
             layoutOptions.Controls.Add(advanced);
             layoutOptions.Controls.Add(HelpLink("Что меняют параметры","Компоновка"));
+            ConfigureCheck(createDiagnostics,"Создавать диагностические данные");
+            layoutOptions.Controls.Add(createDiagnostics);
+            layoutOptions.Controls.Add(Note("Сохраняет ZIP со снимком линии, параметрами выпуска и журналами. Архив можно передать для разбора ошибки.",320));
         }
     }
 

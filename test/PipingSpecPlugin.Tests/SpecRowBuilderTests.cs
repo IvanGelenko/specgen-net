@@ -193,10 +193,8 @@ namespace PipingSpecPlugin.Tests
         }
 
         [Fact]
-        public void NaN_And_Negative_Weights_Do_Not_Poison_The_Row()
+        public void InvalidWeightsLeaveMassBlankForTheWholeRow()
         {
-            // A flange whose Weight field is garbage must not produce a
-            // "NaN кг" cell — the bad value is dropped, the good one wins.
             var good = Flange(1); good.Weight = "7.5";
             var nan = Flange(2); nan.Weight = "NaN";
             var neg = Flange(3); neg.Weight = "-3";
@@ -204,8 +202,9 @@ namespace PipingSpecPlugin.Tests
                 f.PartSizeLongDesc = good.PartSizeLongDesc;   // share bucket
             var rows = new SpecRowBuilder().Build(new[] { good, nan, neg });
             var row = Assert.Single(rows);
-            Assert.Equal(7.5, row.Weight);                    // only the valid weight
-            Assert.False(double.IsNaN(row.Weight));
+            Assert.Equal(3, row.Qty);
+            Assert.Equal("", SpecTemplateWriter.SpecRowCells(1, row)[7]);
+            Assert.Contains("2 из 3", row.Note);
         }
 
         [Fact]

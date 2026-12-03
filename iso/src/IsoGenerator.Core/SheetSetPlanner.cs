@@ -161,10 +161,11 @@ public static class SheetSetPlanner
                                 PipeSupportCrossingException collision=>collision.LowerPipe,
                                 PipeValveOverlapException overlap=>overlap.Valve,
                                 PipeProjectionOverlapException overlap=>overlap.OtherPipe,
+                                PipeHiddenByCrossingException hidden=>hidden.Obstacle,
                                 _=>null
                             };
                             string? local=other is not null&&other!=ex.SourceId
-                                ?TransverseRepairs(snapshot,ex.SourceId,other,ex is PipeValveOverlapException or PipeProjectionOverlapException)
+                                ?TransverseRepairs(snapshot,ex.SourceId,other,ex is PipeValveOverlapException or PipeProjectionOverlapException or PipeHiddenByCrossingException)
                                     .FirstOrDefault(handle=>congestionRetries.GetValueOrDefault(handle)<(ex is PipeValveOverlapException?4:2))
                                 :NearestPipe(snapshot,ex.SourceId);
                             if(local is null)throw;
@@ -293,8 +294,14 @@ public static class SheetSetPlanner
             var scene=sheet.Scene;
             if(scene.BomOnly)return sheet;
             var symbols=scene.Symbols??Array.Empty<SymbolGlyph>();
+            var protectedLeaders=scene.Annotations.Where(label=>LeaderDimensionBand.UsesNativeKnee(label.Role)&&
+                    label.Anchor.HasValue&&label.LeaderKnee.HasValue)
+                .Select(label=>(Label:label,Shelf:scene.Strokes.FirstOrDefault(stroke=>stroke.Role=="elevation-shelf"&&
+                    stroke.SourceId==label.SourceId&&stroke.Points.Contains(label.LeaderKnee!.Value))))
+                .Where(leader=>leader.Shelf is not null).ToArray();
             bool Fits(IReadOnlyList<PipeDimension> trial)
             {
+                if(ContinuationClearance.Count(scene with{Dimensions=trial})>ContinuationClearance.Count(scene))return false;
                 var obstacles=DimensionRouting.TextObstacles(scene.Strokes,symbols);
                 if(DimensionTextPlacement.FinalCollisions(trial,obstacles).Length>0)return false;
                 var labels=scene.Annotations.Where(label=>label.Role is not ("title" or "status"))
@@ -305,6 +312,24 @@ public static class SheetSetPlanner
                     var afterInk=AnnotationPlacement.DimensionBox(after);
                     var beforeLines=DimensionRouting.GetSegments(new[]{before});
                     var afterLines=DimensionRouting.GetSegments(new[]{after});
+                    var beforeBands=LeaderDimensionBand.Build(new[]{before});
+                    var afterBands=LeaderDimensionBand.Build(new[]{after});
+                    foreach(var (label,shelf) in protectedLeaders)
+                    {
+                        var left=shelf!.Points[0];var right=shelf.Points[^1];
+                        var shelfLine=new DimensionRouting.Segment(left,right,false);
+                        var leg=new DimensionRouting.Segment(label.Anchor!.Value,label.LeaderKnee!.Value,false);
+                        bool Crosses(DimensionRouting.Segment[] lines,DimensionRouting.Segment path)=>
+                            lines.Any(line=>DimensionRouting.CheckCross(path,line));
+                        if(Crosses(afterLines,shelfLine)&&!Crosses(beforeLines,shelfLine))return false;
+                        if(label.Role=="elevation"&&Crosses(afterLines,leg)&&!Crosses(beforeLines,leg))return false;
+                        if(LeaderDimensionBand.IsReference(label.Role))
+                        {
+                            var text=AnnotationPlacement.Bounds(label);
+                            if(afterBands.Any(band=>band.Intersects(left,right,text))&&
+                                !beforeBands.Any(band=>band.Intersects(left,right,text)))return false;
+                        }
+                    }
                     bool Hits(DimensionRouting.Segment[] lines,AnnotationPlacement.Box label)=>
                         lines.Any(line=>AnnotationPlacement.Hits(line.A,line.B,label));
                     if(labels.Any(label=>(afterInk.Overlaps(label)&&!beforeInk.Overlaps(label))||
@@ -749,6 +774,7 @@ public static class SheetSetPlanner
                     }
                     if(!improved)break;
                 }
+                best=RepairCrowdedContinuations(best);
                 best=Expand(best);
             }
             catch(PlanningLimitException){cancellationToken.ThrowIfCancellationRequested();}
@@ -760,6 +786,50 @@ public static class SheetSetPlanner
         {
             for(int index=0;index<candidate.Layout.Count&&execution.CanTryOptionalVariant();index++)
                 candidate=candidate.Layout.TryExpand(index,candidate.Sheets,FillPaper);
+            return candidate;
+        }
+
+        (PartitionLayout Layout,PlannedSheet[] Sheets) RepairCrowdedContinuations((PartitionLayout Layout,PlannedSheet[] Sheets) candidate)
+        {
+            for(int index=0;index<candidate.Layout.Count&&execution.CanTryOptionalVariant();index++)
+            {
+                var sheet=candidate.Sheets[index];
+                if(ContinuationClearance.Count(sheet.Scene)==0)continue;
+                var dimensions=DimensionRouting.GetSegments(sheet.Scene.Dimensions);
+                var crowded=sheet.Scene.Annotations.Where(label=>ContinuationClearance.Count(label,dimensions)>0);
+                var pipes=crowded.Select(label=>NearestPipe(sheet.Snapshot,label.SourceId)).OfType<string>()
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var affected=candidate.Layout.Neighbors(index).Append(index).ToArray();
+                foreach(string pipe in pipes)
+                {
+                    var original=SheetGeometry.From(candidate.Layout.BaseScene(index));
+                    double step=Math.Max(settings.PipeGridStep,settings.PipeAdjustment);
+                    foreach(double delta in new[]{-step,step,-2*step,2*step})
+                    {
+                        if(!execution.CanTryOptionalVariant())return candidate;
+                        var extensions=new Dictionary<string,double>(original.Extensions??new Dictionary<string,double>(),StringComparer.OrdinalIgnoreCase);
+                        extensions[pipe]=extensions.GetValueOrDefault(pipe)+delta;
+                        var geometry=original with{Extensions=extensions};
+                        try
+                        {
+                            execution.Report("Размещение выноски перехода вне размерных линий",variant:true);
+                            var trial=candidate.Layout.WithGeometry(index,geometry);
+                            var updated=candidate.Sheets.ToArray();
+                            foreach(int member in affected)updated[member]=trial.Compose(member);
+                            if(affected.Any(member=>LayoutQuality.Dimensions(updated[member].Scene)
+                                .CompareTo(LayoutQuality.Dimensions(candidate.Sheets[member].Scene))>0))continue;
+                            if(affected.Sum(member=>ContinuationClearance.Count(updated[member].Scene))>=
+                               affected.Sum(member=>ContinuationClearance.Count(candidate.Sheets[member].Scene)))continue;
+                            candidate=(trial,updated);
+                            break;
+                        }
+                        catch(SheetCapacityException rejected)
+                        {
+                            execution.Reject(rejected,sheet.Snapshot.Parts.Count,geometry.Level,geometry.Margin,geometry.Extensions,geometry.Scale);
+                        }
+                    }
+                }
+            }
             return candidate;
         }
     }

@@ -10,6 +10,7 @@ public readonly record struct AnnotationPresentation(int Priority,bool Leader=fa
         "external-line" or "equipment-connection"=>new(1,Leader:true,RemoteLeader:true,MultilineLeader:true),
         "support-type"=>new(1,Leader:true),
         "elevation"=>new(2,Leader:true,RemoteLeader:true),
+        "flange-position"=>new(3,Leader:true),
         "position" or "position-group"=>new(3),
         "continuation"=>new(4,Leader:true,RemoteLeader:true,MultilineLeader:true),
         _=>new(4)

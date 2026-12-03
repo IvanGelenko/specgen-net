@@ -18,6 +18,12 @@ internal sealed class PipeProjectionOverlapException(string pipe,string otherPip
     public string OtherPipe{get;}=otherPipe;
 }
 
+internal sealed class PipeHiddenByCrossingException(string pipe,string obstacle)
+    :SheetCapacityException($"Графический разрыв у детали {obstacle} полностью скрывает трубу {pipe}; требуется разнести детали на листе.",pipe,conflict:LayoutConflict.ComponentCollision)
+{
+    public string Obstacle{get;}=obstacle;
+}
+
 public static class PipeCrossingBreaks
 {
     public const double DefaultGapLength = 6.0;
@@ -277,6 +283,7 @@ public static class PipeCrossingBreaks
                         double t0 = Math.Max(0.0, t - deltaT);
                         double t1 = Math.Min(1.0, t + deltaT);
                         breakIntervals[i].Add((t0, t1));
+                        repairs[i].Add((t0,t1,g.SourceId));
                     }
                 }
             }
@@ -326,6 +333,7 @@ public static class PipeCrossingBreaks
                     double t0 = Math.Max(0.0, t - deltaT);
                     double t1 = Math.Min(1.0, t + deltaT);
                     breakIntervals[i].Add((t0, t1));
+                    repairs[i].Add((t0,t1,cs.SourceId));
                 }
             }
         }
@@ -383,6 +391,7 @@ public static class PipeCrossingBreaks
             }
             merged.Add(current);
 
+            int previousCount = result.Count;
             double cursor = 0.0;
             double dax = seg.P2.X - seg.P1.X;
             double day = seg.P2.Y - seg.P1.Y;
@@ -411,6 +420,11 @@ public static class PipeCrossingBreaks
                     var endPt = new SheetPoint(seg.P1.X + 1.0 * dax, seg.P1.Y + 1.0 * day);
                     result.Add(new Stroke(seg.OriginalStroke.SourceId, "pipe", new[] { startPt, endPt }));
                 }
+            }
+            if(result.Count==previousCount)
+            {
+                string obstacle=repairs[i].MaxBy(gap=>gap.End-gap.Start).Pipe;
+                throw new PipeHiddenByCrossingException(seg.OriginalStroke.SourceId,obstacle);
             }
         }
 

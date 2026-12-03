@@ -19,9 +19,7 @@ namespace PipingSpecPlugin.Spec
         public bool ExcludeEquipment = true;
         public bool ExcludeConnectors = true;
         // Default false on the options object itself; the picker and saved
-        // settings drive the real value (which defaults to true). When on,
-        // the caller must also supply ValveCompanionPnPIds from
-        // ValveCompanionFinder.Discover.
+        // settings drive the real value (which defaults to true).
         public bool ExcludeValveCompanions = false;
         public bool ExcludeValvesAndInstruments = false;
 
@@ -31,9 +29,7 @@ namespace PipingSpecPlugin.Spec
         // PartReader; empty if reader didn't see any equipment.
         public ISet<int> EquipmentOwnedPnPIds = null;
 
-        // PnPIDs flagged by ValveCompanionFinder as the matching flange/
-        // gasket/bolt set of a valve. Only excluded when
-        // ExcludeValveCompanions is also true.
+        // Optional precomputed exclusions for callers without topology.
         public ISet<int> ValveCompanionPnPIds = null;
 
         // LEGACY precomputed PipeBend folding state (tests / old callers).
@@ -134,18 +130,26 @@ namespace PipingSpecPlugin.Spec
             if (_opts.Lines != null)
                 lineSet = new HashSet<string>(_opts.Lines, StringComparer.Ordinal);
 
+            bool MatchesStatus(PartRecord r) => statusSet == null || statusSet.Contains(r.Status ?? "");
+            bool MatchesLine(PartRecord r) => lineSet == null || lineSet.Contains(
+                string.IsNullOrEmpty(r.LineNumberTag) ? SpecConstants.NullLine : r.LineNumberTag);
+
+            var valveCompanions = _opts.ExcludeValveCompanions
+                ? _opts.ValveCompanionPnPIds ?? ValveCompanionFinder.Discover(rowList, _opts.Topology,
+                    valve => MatchesStatus(valve) && MatchesLine(valve))
+                : null;
+
             if (_opts.IncludePipeBendsAsPipe)
             {
                 // Fold only selected source parts. Connectors stay in the graph
                 // for traversal, but excluded bends cannot donate their length.
                 var selected = rowList.Where(r =>
-                    (statusSet == null || statusSet.Contains(r.Status ?? "")) &&
+                    MatchesStatus(r) &&
                     (catSet == null || catSet.Contains(NormalizeCategory(r))) &&
-                    !(_opts.ExcludeValvesAndInstruments && IsValveOrInstrument(NormalizeCategory(r))) &&
-                    (lineSet == null || lineSet.Contains(string.IsNullOrEmpty(r.LineNumberTag)
-                        ? SpecConstants.NullLine : r.LineNumberTag)) &&
+                    !(_opts.ExcludeValvesAndInstruments && IsValveOrInstrument(r, NormalizeCategory(r))) &&
+                    MatchesLine(r) &&
                     !(_opts.EquipmentOwnedPnPIds?.Contains(r.PnPID) ?? false) &&
-                    !(_opts.ExcludeValveCompanions && (_opts.ValveCompanionPnPIds?.Contains(r.PnPID) ?? false)))
+                    !(valveCompanions?.Contains(r.PnPID) ?? false))
                     .ToList();
                 var foldInput = selected.Concat(rowList.Where(r =>
                     NormalizeCategory(r) == "P3dConnector")).Distinct().ToList();
@@ -171,20 +175,18 @@ namespace PipingSpecPlugin.Spec
                 if (bendsConsumed != null && bendsConsumed.Contains(r.PnPID))
                 { Drop("pipe-bend-folded"); continue; }
 
-                if (statusSet != null && !statusSet.Contains(r.Status ?? ""))
+                if (!MatchesStatus(r))
                 { Drop("status"); continue; }
 
                 if (_opts.EquipmentOwnedPnPIds != null
                     && _opts.EquipmentOwnedPnPIds.Contains(r.PnPID))
                 { Drop("equipment-owned"); continue; }
 
-                if (_opts.ExcludeValveCompanions
-                    && _opts.ValveCompanionPnPIds != null
-                    && _opts.ValveCompanionPnPIds.Contains(r.PnPID))
+                if (valveCompanions?.Contains(r.PnPID) == true)
                 { Drop("valve-companion"); continue; }
 
                 var category = NormalizeCategory(r);
-                if (_opts.ExcludeValvesAndInstruments && IsValveOrInstrument(category))
+                if (_opts.ExcludeValvesAndInstruments && IsValveOrInstrument(r, category))
                 { Drop("valve-or-instrument"); continue; }
                 if (_opts.ExcludeEquipment && category == "Equipment")
                 { Drop("equipment-category"); continue; }
@@ -362,12 +364,15 @@ namespace PipingSpecPlugin.Spec
                     pieces = qparsed ?? 1.0;
                 }
 
+                var wallThickness = isPipe || r.IsPipeBend
+                    ? PipeBendFolder.WallThicknessMillimetres(r)
+                    : ParseNullableDouble(r.WallThickness);
                 var key = new BucketKey(category, groupingName, ndVal, nomUnit, material,
                                         typeMark, itemCode, manuf, currentLine,
                                         _opts.DisableElementGrouping ? r.PnPID : 0,
                                         ((r.PressureClass ?? "").Trim(), (r.Facing ?? "").Trim(),
                                          DesignStandardOf(r)),
-                                        (ParseNullableDouble(r.WallThickness), (r.Schedule ?? "").Trim()));
+                                         (wallThickness, (r.Schedule ?? "").Trim()));
                 if (!buckets.TryGetValue(key, out var b))
                 {
                     b = new Bucket { LineTag = currentLine, Name = name };
@@ -406,44 +411,45 @@ namespace PipingSpecPlugin.Spec
                     // constraints as a connected target in PipeBendFolder.
                     if (!r.IsPipeBend)
                         pipeFallbackBuckets[FallbackKey(r.SourceDwgPath, rawLine, ndVal, nomUnit,
-                            spec, material, ParseNullableDouble(r.WallThickness), r.Schedule, r.PressureClass)] = b;
-                    // A zero/negative LinearWeight is "not filled in", not a
-                    // mass: fall through to Weight / length instead of
-                    // reporting the pipe as massless while Weight is set.
-                    var lw = ParseNullableDouble(r.LinearWeight);
-                    if (lw.HasValue && lw.Value > 0)
+                            spec, material, PipeStandardOf(r), wallThickness,
+                            r.Schedule, r.PressureClass)] = b;
+                    var lengthMetres = ParseDouble(r.Length) * toMeters;
+                    if (r.IsPipeBend)
                     {
-                        // LinearWeight is a per-length quantity (kg/m), so it
-                        // takes the linear factor, NOT toKg (which is derived
-                        // from WeightUnit and may be a non-linear unit).
-                        var linearUnit = string.IsNullOrWhiteSpace(r.LinearWeightUnit) ? r.WeightUnit : r.LinearWeightUnit;
-                        if (!string.IsNullOrWhiteSpace(r.LinearWeightUnit) &&
-                            !LinearMassUnits.Contains(linearUnit.Trim().ToLowerInvariant()))
-                        {
-                            // Length is fine, mass is not: keep the pipe, flag
-                            // the mass (used to throw for the whole spec).
-                            massFlagged = true;
-                            _review.Add(ReviewItem.ForPart(r,
-                                $"Неизвестная единица погонной массы «{linearUnit.Trim()}» — масса не учтена", name));
-                        }
-                        else
-                            AddWeight(b, lw.Value * LinearWeightFactor(linearUnit), ParseDouble(r.Length) * toMeters);
+                        var mass = BendMass(r);
+                        if (mass.HasValue) AddWeight(b, mass.Value / lengthMetres, lengthMetres);
                     }
                     else
                     {
-                        var w = ParseNullableDouble(r.Weight);
-                        var l = ParseNullableDouble(r.Length);
-                        if (w.HasValue && l.HasValue && l.Value > 0)
+                        var linearWeight = ParseNullableDouble(r.LinearWeight);
+                        var explicitUnit = r.LinearWeightUnit?.Trim();
+                        bool unknownLinearUnit = linearWeight > 0 && !string.IsNullOrEmpty(explicitUnit)
+                            && !LinearMassUnits.Contains(explicitUnit.ToLowerInvariant());
+                        if (linearWeight > 0 && !unknownLinearUnit)
                         {
-                            var lenM = l.Value * toMeters;
-                            var wf = WeightFactor(r.WeightUnit);
-                            if (!wf.HasValue)
+                            var unit = string.IsNullOrEmpty(explicitUnit) ? r.WeightUnit : explicitUnit;
+                            AddWeight(b, linearWeight.Value * LinearWeightFactor(unit), lengthMetres);
+                        }
+                        if (b.Weights.Count == weightsBefore)
+                        {
+                            var totalWeight = ParseNullableDouble(r.Weight);
+                            var factor = WeightFactor(r.WeightUnit);
+                            if (totalWeight > 0 && factor.HasValue)
+                                AddWeight(b, totalWeight.Value * factor.Value / lengthMetres, lengthMetres);
+                            else if (totalWeight > 0 && !unknownLinearUnit)
                             {
                                 massFlagged = true;
                                 _review.Add(ReviewItem.ForPart(r,
                                     $"Неизвестная единица массы «{(r.WeightUnit ?? "").Trim()}» — масса не учтена", name));
                             }
-                            else if (lenM > 0) AddWeight(b, w.Value * wf.Value / lenM, lenM);
+                        }
+                        if (unknownLinearUnit)
+                        {
+                            massFlagged = true;
+                            var outcome = b.Weights.Count > weightsBefore
+                                ? "использована полная масса трубы" : "масса не учтена";
+                            _review.Add(ReviewItem.ForPart(r,
+                                $"Неизвестная единица погонной массы «{explicitUnit}» — {outcome}", name));
                         }
                     }
                 }
@@ -451,7 +457,12 @@ namespace PipingSpecPlugin.Spec
                 {
                     b.Qty += (decimal)pieces;
                     var w = ParseNullableDouble(r.Weight);
-                    if (w.HasValue)
+                    if (r.IsPipeBend)
+                    {
+                        var mass = BendMass(r);
+                        if (mass.HasValue) AddWeight(b, mass.Value / pieces, pieces);
+                    }
+                    else if (w.HasValue)
                     {
                         // In Plant 3D, the Weight property of multi-piece entities (like BoltSets)
                         // represents the total weight of the set. To get the unit weight of a single
@@ -465,22 +476,6 @@ namespace PipingSpecPlugin.Spec
                         }
                         else
                             AddWeight(b, w.Value * wf.Value / pieces, pieces);
-                    }
-                    // A bend counted in pieces («Детали трубопроводов»: folding
-                    // off, or an ON-mode orphan without a length) usually has
-                    // no Weight of its own — the catalogue describes it as bent
-                    // PIPE. Its mass is then its arc length (CutLength, see
-                    // PartPropertyReader) × the pipe's linear mass, when the
-                    // bend's own record carries both; otherwise every such bend
-                    // landed in the review section as "масса не задана". Never
-                    // overrides a real Weight, and never guesses past an
-                    // unknown unit. No double count: a bend folded into a pipe
-                    // never reaches this branch, and an ON-mode orphan WITH a length is a «Трубы»
-                    // row whose mass column is already kg/m.
-                    if (r.IsPipeBend && b.Weights.Count == weightsBefore && !massFlagged)
-                    {
-                        var bendKg = BendMassFromLinearWeight(r);
-                        if (bendKg.HasValue) AddWeight(b, bendKg.Value / pieces, pieces);
                     }
                 }
 
@@ -498,15 +493,19 @@ namespace PipingSpecPlugin.Spec
             {
                 bucket.Qty += (decimal)metres;
                 if (foldedBends == null || !foldedBends.TryGetValue(targetId, out var bends))
+                {
+                    bucket.SourceCount++;
+                    _review.Add(new ReviewItem
+                    {
+                        Reason = "Масса добавленной длины гибов неизвестна — графа массы оставлена пустой",
+                        Description = bucket.Name,
+                    });
                     return;
+                }
 
                 foreach (var (bend, length) in bends)
                 {
-                    var weight = ParseNullableDouble(bend.Weight);
-                    var factor = WeightFactor(bend.WeightUnit);
-                    var mass = weight > 0 && factor.HasValue
-                        ? weight.Value * factor.Value
-                        : BendMassFromLinearWeight(bend);
+                    var mass = BendMass(bend);
                     bucket.SourceCount++;
                     if (mass > 0 && double.IsFinite(mass.Value / length))
                         AddWeight(bucket, mass.Value / length, length);
@@ -542,14 +541,16 @@ namespace PipingSpecPlugin.Spec
 
                     Bucket target = null;
                     if (extraPipeOrphanInfo != null
-                        && extraPipeOrphanInfo.TryGetValue(orphanPipePid, out var info))
+                        && extraPipeOrphanInfo.TryGetValue(orphanPipePid, out var info)
+                        && info.NominalDiameter > 0)
                     {
                         // Round here too: ExtraPipeOrphanInfo can come from a
                         // caller (legacy precomputed path) that did not
                         // quantise ND, while fallbackKey uses the rounded
                         // ndVal. Unrounded 3.99999 vs 4.000 never matched.
                         var exactKey = FallbackKey(info.DrawingPath, bendLine, Math.Round(info.NominalDiameter, 3),
-                            info.NominalUnit, info.Spec, info.Material, info.WallThickness, info.Schedule, info.PressureClass);
+                            info.NominalUnit, info.Spec, info.Material, info.PipeStandard, info.WallThickness,
+                            info.Schedule, info.PressureClass);
                         pipeFallbackBuckets.TryGetValue(exactKey, out target);
                     }
 
@@ -612,14 +613,14 @@ namespace PipingSpecPlugin.Spec
 
                 double weight = 0;
                 string weightWarning = "";
-                if (b.Weights.Count > 0)
+                if (b.Weights.Count > 0 && b.Weights.Count == b.SourceCount)
                 {
+                    weight = b.WeightedMass / b.WeightQuantity;
                     var min = b.Weights.Min();
                     var max = b.Weights.Max();
                     if (min > 0 && (max - min) / min > 0.05)
                     {
                         weightWarning = $"Внимание: разный вес {FormatInv(min)}..{FormatInv(max)} кг";
-                        weight = b.WeightedMass / b.WeightQuantity;
                         _warnings.Add(
                             $"Разнородные веса в группе '{b.Name}': {FormatInv(min)}..{FormatInv(max)} кг. Использовано среднее: {weight.ToString("F3", CultureInfo.InvariantCulture)} кг.");
                         // Row-level doubt (no single part is "wrong"), so no
@@ -630,19 +631,10 @@ namespace PipingSpecPlugin.Spec
                             Description = string.IsNullOrEmpty(b.Name) ? null : b.Name,
                         });
                     }
-                    else
-                    {
-                        // Weights agree within 5% — use the average rather
-                        // than Weights[0]. The first element depends on DWG
-                        // read order, which would make the same project emit
-                        // a slightly different weight between runs; the
-                        // average is order-independent and deterministic.
-                        weight = b.WeightedMass / b.WeightQuantity;
-                    }
                 }
                 if (b.Weights.Count < b.SourceCount)
                 {
-                    var missing = $"Масса не задана или некорректна у {b.SourceCount - b.Weights.Count} из {b.SourceCount} компонентов";
+                    var missing = $"Графа массы оставлена пустой: нет достоверной массы у {b.SourceCount - b.Weights.Count} из {b.SourceCount} компонентов";
                     weightWarning = string.IsNullOrEmpty(weightWarning) ? missing : weightWarning + "; " + missing;
                     _warnings.Add($"{b.Name}: {missing}.");
                 }
@@ -790,7 +782,7 @@ namespace PipingSpecPlugin.Spec
         /// internal, but culture-dependent "F6" is a needless trap.
         /// </summary>
         static string FallbackKey(string drawing, string line, double nd, string nominalUnit, string spec, string material,
-                                  double? wall, string schedule, string pressure)
+                                  string pipeStandard, double? wall, string schedule, string pressure)
             => string.Join("|",
                 (drawing ?? "").ToUpperInvariant(),
                 line ?? "",
@@ -798,6 +790,7 @@ namespace PipingSpecPlugin.Spec
                 (nominalUnit ?? "").Trim().ToLowerInvariant(),
                 (spec ?? "").Trim(),
                 (material ?? "").Trim(),
+                (pipeStandard ?? "").Trim().ToUpperInvariant(),
                 wall.HasValue ? wall.Value.ToString("R", CultureInfo.InvariantCulture) : "",
                 (schedule ?? "").Trim(),
                 (pressure ?? "").Trim());
@@ -822,9 +815,11 @@ namespace PipingSpecPlugin.Spec
         static bool IsConnector(string category, PartRecord r)
             => CategoryClassifier.IsConnector(category, r);
 
-        static bool IsValveOrInstrument(string category)
+        static bool IsValveOrInstrument(PartRecord part, string category)
             => CategoryClassifier.CanonicalSection(category) is "Valves" or "Instruments"
-                || string.Equals(category, "Valve", StringComparison.OrdinalIgnoreCase);
+                || string.Equals(category, "Valve", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(part.PnPClassName?.Trim(), "Valve", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(part.PnPClassName?.Trim(), "Instrument", StringComparison.OrdinalIgnoreCase);
 
         static string RawName(PartRecord r)
             => CollapseWs(FirstNonEmpty(r.PartSizeLongDesc, r.PartFamilyLongDesc, r.ShortDescription) ?? "");
@@ -867,6 +862,14 @@ namespace PipingSpecPlugin.Spec
         static string DesignStandardOf(PartRecord r)
             => FirstNonEmpty(r.DesignStd, r.CompatibleStandard)?.Trim() ?? "";
 
+        internal static string PipeStandardOf(PartRecord r)
+        {
+            var standard = DesignStandardOf(r);
+            if (r.IsPipeBend || string.IsNullOrEmpty(standard))
+                standard = BendNameNormalizer.GetPipeStandard(RawName(r)) ?? standard;
+            return standard;
+        }
+
         static string FirstNonEmpty(params string[] xs)
         {
             foreach (var x in xs)
@@ -875,10 +878,41 @@ namespace PipingSpecPlugin.Spec
         }
 
         static readonly string[] LinearMassUnits = { "kg/m", "кг/м", "lb/ft" };
+        const double PoundsPerFootToKilogramsPerMetre = 1.488163943;
+
+        static double? BendMass(PartRecord bend)
+        {
+            var weight = ParseNullableDouble(bend.Weight);
+            var factor = WeightFactor(bend.WeightUnit);
+            if (weight > 0 && factor.HasValue)
+            {
+                var kg = weight.Value * factor.Value;
+                if (double.IsFinite(kg) && kg > 0)
+                {
+                    // Some Plant records retain the pre-conversion Weight
+                    // even after LinearWeight was converted to kg/m.
+                    // Match the exact imperial conversion to the precision
+                    // of the six-decimal Plant Weight property.
+                    var weightUnit = bend.WeightUnit?.Trim();
+                    var linearUnit = bend.LinearWeightUnit?.Trim().ToLowerInvariant();
+                    if ((string.Equals(weightUnit, "kg", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(weightUnit, "кг", StringComparison.OrdinalIgnoreCase))
+                        && LinearMassUnits.Contains(linearUnit))
+                    {
+                        var converted = BendMassFromLinearWeight(bend);
+                        if (converted.HasValue
+                            && Math.Abs(kg - converted.Value / PoundsPerFootToKilogramsPerMetre) <= 0.0000005)
+                            return converted;
+                    }
+                    return kg;
+                }
+            }
+            return BendMassFromLinearWeight(bend);
+        }
 
         /// <summary>
-        /// Mass of ONE pipe bend from its own record: arc length (Length is
-        /// CutLength for bends) × linear mass. null when either value is
+        /// Mass of one pipe bend from its full CutLength, including the
+        /// straight tails, times linear mass. null when either value is
         /// missing / non-positive or a unit is unknown — then the bend stays
         /// "масса не задана" rather than getting a guessed number. Same unit
         /// rules as the pipe rows: LinearWeightUnit when set (kg/m, lb/ft),
@@ -939,12 +973,9 @@ namespace PipingSpecPlugin.Spec
             {
                 case "":
                 case "kg":
-                case "кг":
-                case "кг/м":
-                case "kg/m": return 1.0;
+                case "кг": return 1.0;
                 case "г": case "g": return 0.001;
                 case "lb":   return 0.45359237;
-                case "lb/ft":return 1.488163943;
                 default: return null;
             }
         }
@@ -966,7 +997,7 @@ namespace PipingSpecPlugin.Spec
             switch (u)
             {
                 case "кг/м": case "kg/m": return 1.0;
-                case "lb/ft": return 1.488163943;
+                case "lb/ft": return PoundsPerFootToKilogramsPerMetre;
                 default:      return 1.0;   // assume already kg/m
             }
         }

@@ -21,7 +21,7 @@ namespace PipingSpecPlugin.Spec
     ///     the same item, so the pair is sorted (smaller value first) —
     ///     the key becomes symmetric and the display stays readable and
     ///     deterministic (it no longer depends on DWG read order).
-    ///  2. "длина=…" is a computed arc length and carries float noise
+    ///  2. "длина=…" is the full cut length including tails and carries float noise
     ///     (325.7 vs 325.70 vs 325.7000001). It is rounded to one decimal
     ///     place (AwayFromZero, in decimal arithmetic — no binary
     ///     325.75 → 325.7 surprises) and written without trailing zeros.
@@ -58,6 +58,12 @@ namespace PipingSpecPlugin.Spec
         static readonly Regex Tails = new(@",?\s*(?<![\p{L}\d])[ДD][12]\s*=\s*" + Num + @"(?:\s*мм\b)?(?=\s*[,;]|\s*$)", SpecFieldOptions);
         static readonly Regex PipeStandard = new(@"(\bтруба\s+" + Num + @"\s*[xх×]\s*" + Num
             + @"(?:\s*мм)?)[ \t]+(ГОСТ\s+(?:Р\s+)?\d+(?:\.\d+)*(?:\s*[-–—]\s*\d+)?)(?:\s*/\s*|(?=\s*[,;]|\s*$))", SpecFieldOptions);
+
+        internal static string GetPipeStandard(string name)
+        {
+            var match = PipeStandard.Match(name);
+            return match.Success ? match.Groups[2].Value : null;
+        }
 
         internal static (string Name, string Standard) FormatForSpecification(string name)
         {

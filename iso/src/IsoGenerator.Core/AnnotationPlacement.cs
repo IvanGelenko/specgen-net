@@ -6,17 +6,20 @@ internal static class AnnotationPlacement
         public bool Overlaps(Box b)=>Left<b.Right&&Right>b.Left&&Bottom<b.Top&&Top>b.Bottom;
     }
     static int TextLength(string text)=>text.Split('\n').Max(line=>line.Length);
-    static Box TextBox(SheetPoint p,string text,bool position=false,double rotation=0)
+    static Box TextBox(SheetPoint p,string text,bool position=false,double rotation=0,bool nativeKnee=false)
     {
         int length=TextLength(text),lines=text.Count(c=>c=='\n')+1;
-        var local=position?new Box(-1,-.8,length*2.1+2,5):new Box(-.8,-.6-(lines-1)*4.8,length*2.1+1.5,4.6);
+        var local=position?new Box(-1,-.8,length*2.1+2,5):
+            nativeKnee?new Box(-1,-1.5-(lines-1)*4.8,length*2.7+2,4.6):
+            new Box(-.8,-.6-(lines-1)*4.8,length*2.1+1.5,4.6);
         double ratio=IsoAdvancedSettings.Current.LeaderTextHeight/3.5;
         local=new Box(local.Left*ratio,local.Bottom*ratio,local.Right*ratio,local.Top*ratio);
         double cos=Math.Cos(rotation),sin=Math.Sin(rotation);
         var corners=(from x in new[]{local.Left,local.Right} from y in new[]{local.Bottom,local.Top} select new SheetPoint(p.X+x*cos-y*sin,p.Y+x*sin+y*cos)).ToArray();
         return new(corners.Min(v=>v.X),corners.Min(v=>v.Y),corners.Max(v=>v.X),corners.Max(v=>v.Y));
     }
-    internal static Box Bounds(Annotation label)=>TextBox(label.Position,label.Text,rotation:label.Rotation);
+    internal static Box Bounds(Annotation label)=>TextBox(label.Position,label.Text,rotation:label.Rotation,
+        nativeKnee:LeaderDimensionBand.UsesNativeKnee(label.Role));
     internal static bool Hits(SheetPoint a,SheetPoint b,Box box)
     {
         double low=0,high=1,dx=b.X-a.X,dy=b.Y-a.Y;
@@ -63,6 +66,8 @@ internal static class AnnotationPlacement
             var p=d.TextPosition!.Value;return new Box(p.X-x,p.Y-y,p.X+x,p.Y+y);
         }).ToList();
         var dimensionSegments=DimensionRouting.GetSegments(dimensions);
+        var dimensionBands=labels.Any(label=>LeaderDimensionBand.IsReference(label.Role))
+            ?LeaderDimensionBand.Build(dimensions):Array.Empty<LeaderDimensionBand>();
         var occupied=dimensions.Select(DimensionBox).ToList();
         var insulationLines=strokes.Where(s=>s.Role=="insulation").SelectMany(s=>s.Points.Zip(s.Points.Skip(1),(a,b)=>(A:a,B:b))).ToArray();
         var lines=strokes.Where(s=>s.Role is not ("insulation" or "slope-hatch" or "slope-projection-dimension" or "bend-dimension")).SelectMany(s=>s.Points.Zip(s.Points.Skip(1),(a,b)=>(A:a,B:b))).ToList();
@@ -127,9 +132,14 @@ internal static class AnnotationPlacement
             var presentation=AnnotationPresentation.ForRole(label.Role);
             if(presentation.Leader&&label.Anchor is {} anchor)
             {
-                bool placed=false;double width=TextLength(label.Text)*2.1*(IsoAdvancedSettings.Current.LeaderTextHeight/3.5)+3;int rejectedText=0;
+                bool placed=false;int rejectedText=0;
                 bool remoteLeader=presentation.RemoteLeader;
-                (SheetPoint Anchor,SheetPoint Knee,SheetPoint Left,SheetPoint Right,SheetPoint Text,Box Box,double Crowding,int Crossings,int LeaderCrossings,double Score,double Overflow)? bestLeader=null;
+                bool elevation=label.Role=="elevation";
+                bool reference=LeaderDimensionBand.IsReference(label.Role);
+                bool nativeKnee=LeaderDimensionBand.UsesNativeKnee(label.Role);
+                double ratio=IsoAdvancedSettings.Current.LeaderTextHeight/3.5;
+                double width=nativeKnee?(TextLength(label.Text)*2.7+4)*ratio:TextLength(label.Text)*2.1*ratio+3;
+                (SheetPoint Anchor,SheetPoint Knee,SheetPoint Left,SheetPoint Right,SheetPoint Text,Box Box,double Crowding,int Crossings,int LeaderCrossings,double Score,double Overflow,int NearDimensions,int Bands)? bestLeader=null;
                 // Keep text clear, but allow the leader and shelf to cross dimension ink as a fallback.
                 for(int pass=0;pass<2&&!placed&&bestLeader is null;pass++)
                 foreach(var anchorCandidate in new[]{anchor}.Concat(label.NearbyAnchors??Array.Empty<SheetPoint>()))
@@ -149,7 +159,7 @@ internal static class AnnotationPlacement
                                 var knee=new SheetPoint(anchorCandidate.X+dir.Item1/directionLength*radius,anchorCandidate.Y+dir.Item2/directionLength*radius);
                                 var left=new SheetPoint(knee.X-(shelfSign<0?width:0),knee.Y);
                                 var right=new SheetPoint(left.X+width,left.Y);
-                                var text=new SheetPoint(left.X+1,left.Y+1.5);var box=TextBox(text,label.Text);
+                                var text=new SheetPoint(left.X+1,left.Y+1.5);var box=TextBox(text,label.Text,nativeKnee:nativeKnee);
                                 var envelope=fixedGeometry.HasValue?Union(box,new Box(
                                     Math.Min(anchorCandidate.X,left.X)-.3,Math.Min(anchorCandidate.Y,knee.Y)-.3,
                                     Math.Max(anchorCandidate.X,right.X)+.3,Math.Max(anchorCandidate.Y,knee.Y)+.3)):box;
@@ -167,10 +177,13 @@ internal static class AnnotationPlacement
                                     double crowding=lines.Count(l=>Hits(l.A,l.B,neighbourhood))*10+occupied.Count(b=>b.Overlaps(neighbourhood))*15+bodies.Count(b=>b.Overlaps(neighbourhood))*15;
                                     var leg=new DimensionRouting.Segment(anchorCandidate,knee,false);
                                     var shelf=new DimensionRouting.Segment(left,right,false);
-                                    int crossings=label.Role=="continuation"
+                                    int crossings=reference
                                         ?dimensionSegments.Count(segment=>DimensionRouting.CheckCross(leg,segment)||
                                             DimensionRouting.CheckCross(shelf,segment))
-                                        :lines.Count(l=>DimensionRouting.CheckCross(leg,new(l.A,l.B,false)));
+                                        :lines.Count(l=>DimensionRouting.CheckCross(leg,new(l.A,l.B,false))||
+                                            (elevation&&DimensionRouting.CheckCross(shelf,new(l.A,l.B,false))));
+                                    int nearDimensions=reference?ContinuationClearance.Count(anchorCandidate,knee,dimensionSegments):0;
+                                    int bands=reference?dimensionBands.Count(band=>band.Intersects(left,right,box)):0;
                                     int leaderCrossings=leaderPaths.Count(l=>
                                         DimensionRouting.CheckCross(leg,new(l.A,l.B,false))||
                                         DimensionRouting.CheckCross(shelf,new(l.A,l.B,false))||Hits(l.A,l.B,box));
@@ -183,14 +196,17 @@ internal static class AnnotationPlacement
                                         {
                                             double cost=score+crossings*crossingWeight+crowding*.005;
                                             double priorCost=prior.Score+prior.Crossings*crossingWeight+prior.Crowding*.005;
-                                            better=label.Role=="continuation"
-                                                ?(crossings,leaderCrossings,cost).CompareTo((prior.Crossings,prior.LeaderCrossings,priorCost))<0
-                                                :(leaderCrossings,cost).CompareTo((prior.LeaderCrossings,priorCost))<0;
+                                            better=reference
+                                                ?(bands,nearDimensions,crossings,leaderCrossings,cost)
+                                                    .CompareTo((prior.Bands,prior.NearDimensions,prior.Crossings,prior.LeaderCrossings,priorCost))<0
+                                                :elevation
+                                                    ?(crossings,leaderCrossings,cost).CompareTo((prior.Crossings,prior.LeaderCrossings,priorCost))<0
+                                                    :(leaderCrossings,cost).CompareTo((prior.LeaderCrossings,priorCost))<0;
                                         }
                                         else better=(leaderCrossings,crowding,crossings,score)
                                             .CompareTo((prior.LeaderCrossings,prior.Crowding,prior.Crossings,prior.Score))<0;
                                     }
-                                    if(better)bestLeader=(anchorCandidate,knee,left,right,text,box,crowding,crossings,leaderCrossings,score,overflow);
+                                    if(better)bestLeader=(anchorCandidate,knee,left,right,text,box,crowding,crossings,leaderCrossings,score,overflow,nearDimensions,bands);
                                     continue;
                                 }
                                 strokes.Add(new(label.SourceId,"elevation-leader",new[]{anchorCandidate,knee}));
@@ -200,7 +216,7 @@ internal static class AnnotationPlacement
                             }
                             if(placed)break;
                         }
-                        if(placed||remoteLeader&&bestLeader is {Crowding:0,Crossings:0,LeaderCrossings:0,Overflow:0}&&(!compactLeader||bestLeader.Value.Score<=.05))break;
+                        if(placed||remoteLeader&&bestLeader is {Crowding:0,Crossings:0,LeaderCrossings:0,Overflow:0,NearDimensions:0,Bands:0}&&(!compactLeader||bestLeader.Value.Score<=.05))break;
                     }
                     if(placed)break;
                 }

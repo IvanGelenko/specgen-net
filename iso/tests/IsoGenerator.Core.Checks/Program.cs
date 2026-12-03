@@ -149,6 +149,18 @@ foreach(int sign in new[]{-1,1})
             "A clear vertical vent/drain dimension prefers the right side with witnesses parallel to its actual host");
     }
 }
+var constrainedVent=new PipeDimension("constrained-vent",new(100,100),new(100,120),124,"overall","vent",
+    new(110,100),new(Math.Sqrt(3)/2,.5),TextPosition:new(108,110));
+var ventHostAxis=new ModelPoint(0,-1,0);
+var projectedVentHost=IsometricProjection.Project(ventHostAxis);
+var contextOverWitness=new Stroke("vent-context","context-pipe",new[]{
+    new SheetPoint(100-100*projectedVentHost.X,100-100*projectedVentHost.Y),
+    new SheetPoint(100+100*projectedVentHost.X,100+100*projectedVentHost.Y)});
+var reroutedVent=DimensionRouting.Route(new[]{constrainedVent},new[]{contextOverWitness},Array.Empty<SymbolGlyph>(),0,null,
+    new Dictionary<string,ModelPoint>{{constrainedVent.SourceId,ventHostAxis}}).Single();
+var routedVentAxis=reroutedVent.ExtensionDirection!.Value;
+Assert(Math.Abs(routedVentAxis.X*projectedVentHost.Y-routedVentAxis.Y*projectedVentHost.X)<1e-8,
+    "Routing a crowded vertical vent keeps its witness axis parallel to the host");
 var sideNeck=Pipe("side-neck",new(20,0,0),new(120,0,0));
 var sideValve=Pipe("side-valve",new(120,0,0),new(170,0,0)) with
     {Properties=new Dictionary<string,string>{{"PnPClassName","Valve"}}};
@@ -318,12 +330,29 @@ Assert(documentScene.Annotations.Any(label=>label.Role=="continuation"&&
        "A continuation names the target drawing and uses the global page number");
 var raisedTransition=Pipe("raised",new(0,0,1234),new(1000,0,1234));
 var raisedScene=SheetPlanner.Build(Snapshot(new[]{raisedTransition},Array.Empty<Connection>()),
-    continuations:new[]{new SheetContinuation(raisedTransition.Handle,"S1","П1",2)},sheetCount:2);
+    continuations:new[]{new SheetContinuation(raisedTransition.Handle,"S2","П1",2)},sheetCount:2);
 var raisedNote=raisedScene.Annotations.Single(a=>a.Role=="continuation");
 Assert(raisedNote.Text=="П1 / см. L1\nлист 2\nОТМ. +1.234*"&&raisedNote.LeaderKnee.HasValue&&
     AnnotationPresentation.ForRole(raisedNote.Role).MultilineLeader&&
-    !raisedScene.Annotations.Any(a=>a.Role=="elevation"&&a.Anchor==raisedNote.Anchor),
-    "A continuation carries the actual model elevation in one three-line leader without a duplicate mark");
+    !raisedScene.Annotations.Any(a=>a.Role=="elevation"&&a.Text=="ОТМ. +1.234*"),
+    "A continuation elevation replaces an identical standalone elevation at another point of the sheet");
+var crowdedWitness=new[]{new DimensionRouting.Segment(new(100,115),new(100,90),false)};
+Assert(ContinuationClearance.Count(new(100,115),new(100,80),crowdedWitness)==1&&
+    ContinuationClearance.Count(new(101,115),new(101,80),crowdedWitness)==1&&
+    ContinuationClearance.Count(new(100,115),new(120,95),crowdedWitness)==0,
+    "A continuation detects overlap and near-parallel dimension ink while allowing a shared anchor on a clear exit");
+Assert(ContinuationClearance.Count(new(101,105),new(121,85),crowdedWitness)==1,
+    "A neighbouring witness close to an anchor still needs clearance with a diagonal leader");
+var teeOwner=Pipe("tee-owner",new(20,0,0),new(200,0,0));
+var teeContext=Snapshot(new[]{teeOwner},Array.Empty<Connection>()) with{ExternalLineContexts=new[]{
+    new ExternalLineContext(teeOwner.Handle,"S1","external-tee",sideTee.Handle,"S3",new[]{sideTee},Array.Empty<Connection>())}};
+var teeScene=SheetPlanner.Build(teeContext);
+var teeLegs=teeScene.Strokes.Where(s=>s.SourceId==sideTee.Handle&&s.Role=="context-external-pipe").ToArray();
+var externalTeeCenter=teeLegs.First().Points[0];
+var teeRun=teeLegs.Where(leg=>Math.Abs(leg.Points[1].X-externalTeeCenter.X)<1e-8).ToArray();
+Assert(teeLegs.Length==3&&teeLegs.All(leg=>leg.Points[0]==externalTeeCenter)&&teeRun.Length==2&&
+    (teeRun[0].Points[1].Y-externalTeeCenter.Y)*(teeRun[1].Points[1].Y-externalTeeCenter.Y)<0,
+    "An external tee entered through its branch has a common junction and two collinear opposite run legs");
 var crossScene=new SheetScene("other",Array.Empty<Stroke>(),new[]{
     new Annotation("owner","external-line",new(100,100),"см. 150-KSN011-LS025C-HN\nОТМ. +0.000*",Anchor:new SheetPoint(100,100)),
     new Annotation("owner","external-line",new(200,200),"см. OUTSIDE",Anchor:new SheetPoint(200,200))},
@@ -683,6 +712,20 @@ Assert(!smallDeviationLabels.Any(a=>a.SourceId==nearAxis.Handle&&a.Role=="slope-
     !smallDeviationStrokes.Any(s=>s.SourceId==nearAxis.Handle&&s.Role=="slope-triangle")&&
     smallDeviationLabels.Any(a=>a.SourceId==slightlySkewed.Handle&&a.Role=="slope-angle"&&a.Text=="0.2°"),
     "Deviations invisible at the displayed precision omit 0° without dropping meaningful nearby angles");
+foreach(double skew in new[]{3.33716177552,34.1})
+{
+    var shortSkew=Pipe("62B0",default,new(skew,-104.88850921088,0));
+    var shortSkewSnapshot=Snapshot(new[]{shortSkew},Array.Empty<Connection>());
+    SheetPoint ProjectShortSkew(ModelPoint point)=>IsometricProjection.Project(new(point.X*.25,point.Y*.25,point.Z*.25));
+    var sizes=DimensionChainPlanner.Build(shortSkewSnapshot,ProjectShortSkew);
+    var angleStrokes=new List<Stroke>();var angleLabels=new List<Annotation>();
+    SlopeNotation.Add(shortSkewSnapshot,ProjectShortSkew,0,angleStrokes,angleLabels,sizes);
+    bool sameLabel=sizes.Single().Label=="105";
+    Assert(angleLabels.Any(label=>label.Role=="slope-angle")&&
+        angleLabels.Any(label=>label.Role=="slope-projection"&&label.Text=="105")==!sameLabel&&
+        angleStrokes.Count(stroke=>stroke.Role=="slope-projection-dimension")== (sameLabel?0:2),
+        "An angle keeps both meaningful sizes but omits a redundant projection matching the dimension of the same pipe span");
+}
 if(File.Exists(file))
 {
     var live=System.Text.Json.JsonSerializer.Deserialize<PipelineSnapshot>(File.ReadAllText(file))!;
@@ -712,6 +755,15 @@ Assert(!risingSheets[0].Scene.Symbols!.Any(g=>g.Context),"One-sheet result has n
 // Reported KSN010 route: the native marker must produce two readable sheets at scale 10.
 var ksnSnapshot=System.Text.Json.JsonSerializer.Deserialize<PipelineSnapshot>(File.ReadAllText(Path.Combine(testRoot,"tests/fixtures/ksn010-break.json")))!;
 var ksnMap=new IsoSymbolMap(File.ReadAllText(Path.Combine(testRoot,"data/IsoSkeyAcadBlockMap.xml")),fixtureCatalog with{SymbolScale=10,Style=null});
+const double ksnRiserX=87726.48340413372;
+double KsnRiserHeight(SchematicLayout layout,double y)=>Math.Abs(
+    layout.Project(new(ksnRiserX,y,2566)).Y-layout.Project(new(ksnRiserX,y,820)).Y);
+var ksnBaseLayout=new SchematicLayout(ksnSnapshot,symbolMap:ksnMap,fixedScale:.05);
+var ksnExtendedLayout=new SchematicLayout(ksnSnapshot,symbolMap:ksnMap,fixedScale:.05,
+    pipeExtensions:new Dictionary<string,double>{{"6692",60}});
+Near(KsnRiserHeight(ksnExtendedLayout,10075),KsnRiserHeight(ksnExtendedLayout,7875));
+Assert(KsnRiserHeight(ksnExtendedLayout,10075)>=KsnRiserHeight(ksnBaseLayout,10075)+59.99,
+    "Equal KSN010 risers grow together when one side needs extra dimension space");
 var missingPlantProperties=ksnSnapshot with{Parts=ksnSnapshot.Parts.Select(p=>p.Handle=="F98"?p with{Properties=new Dictionary<string,string>()}:p).ToArray()};
 bool rejectedMissingPlant=false;
 try{SheetSetPlanner.Build(missingPlantProperties,ksnMap);}catch(InvalidDataException ex){rejectedMissingPlant=ex.Message.Contains("F98")&&ex.Message.Contains("Plant 3D");}
@@ -725,6 +777,29 @@ Assert(ksnSheets.All(s=>!s.Scene.BillOfMaterials.Any(r=>r.Category==BomCategory.
 var ksnInstrumentIds=ksnSnapshot.Parts.Where(p=>BomCategories.Classify(p)==BomCategory.Instruments).Select(p=>p.Handle).ToHashSet();
 Assert(ksnSheets.SelectMany(s=>s.Scene.Symbols!).All(g=>!ksnInstrumentIds.Contains(g.SourceId)),"KSN010 default output excludes instrument bodies");
 Assert(ksnSheets.SelectMany(s=>s.Scene.Annotations).Count(a=>a.Role=="instrument-tag")==ksnInstrumentIds.Count,"KSN010 retains one leader per instrument");
+Assert(!ksnSheets.SelectMany(s=>s.Scene.Annotations).Any(a=>a.Role=="elevation"&&
+    (ksnInstrumentIds.Contains(a.SourceId)||a.Text=="ОТМ. +1.260*")),"KSN010 instrument elevations are omitted");
+var elevationValve=Pipe("elevation-valve",new(0,0,500),new(0,0,650)) with
+{
+    Properties=new Dictionary<string,string>{{"PnPClassName","Valve"},{"ContentIsoSymbolDefinition","TYPE=VALVE"}}
+};
+var valveElevations=new List<Annotation>();
+ElevationNotation.Add(Snapshot(new[]{elevationValve},Array.Empty<Connection>()),p=>new(p.X,p.Z),valveElevations);
+Assert(valveElevations.Count==0,"A terminal valve does not generate elevation annotations at either port");
+var valveGasket=new Part("test.dwg","elevation-gasket","AcPpDb3dConnector",elevationValve.Line,
+    new[]{new Port("S1",new(0,0,650),new(0,0,-1),"FL"),new Port("S2",new(0,0,654.5),new(0,0,1),"FL")},
+    new Dictionary<string,string>());
+var valveBlank=new Part("test.dwg","elevation-valve-blank","AcPpDb3dPipeInlineAsset",elevationValve.Line,
+    new[]{new Port("S1",new(0,0,654.5),new(0,0,-1),"FL")},
+    new Dictionary<string,string>{{"PnPClassName","BlindFlange"}});
+var pipeBlank=valveBlank with{Handle="elevation-pipe-blank",Ports=new[]{new Port("S1",new(0,0,900),new(0,0,-1),"FL")}};
+var blankedValve=elevationValve with{Ports=elevationValve.Ports.Select(port=>port with{EndCondition="FL"}).ToArray()};
+var independentPipe=Pipe("independent-pipe",new(0,0,800),new(0,0,900));
+ElevationNotation.Add(Snapshot(new[]{blankedValve,valveGasket,valveBlank,pipeBlank,independentPipe},new[]{
+    new Connection(blankedValve.Handle,"S2",valveGasket.Handle,"S1"),new Connection(valveGasket.Handle,"S2",valveBlank.Handle,"S1"),
+    new Connection(independentPipe.Handle,"S2",pipeBlank.Handle,"S1")}),p=>new(p.X,p.Z),valveElevations);
+Assert(valveElevations.All(label=>label.SourceId!=valveBlank.Handle)&&valveElevations.Any(label=>label.Text=="ОТМ. +0.900*"),
+    "Suppress the blind flange across a valve gasket while retaining an independent terminal elevation");
 foreach(var sh in ksnSheets)
 {
  var bounds=SheetComposition.Bounds(sh.Scene);
@@ -934,6 +1009,14 @@ var gapLower=Pipe("gap-lower",new(0,0,0),new(1000,0,0));
 var gapUpper=Pipe("gap-upper",new(500,-500,1000),new(500,500,1000));
 var crossingStrokes=new[]{new Stroke("gap-lower","pipe",new[]{new SheetPoint(0,0),new SheetPoint(100,0)}),new Stroke("gap-upper","pipe",new[]{new SheetPoint(50,-50),new SheetPoint(50,50)})};
 Assert(PipeCrossingBreaks.Apply(crossingStrokes,new[]{gapLower,gapUpper}).Count(st=>st.SourceId=="gap-lower")==2,"An unobstructed lower crossing gets a normal pipe gap");
+var hiddenPipeStrokes=new[]{crossingStrokes[0] with{Points=new[]{new SheetPoint(48,0),new SheetPoint(52,0)}},crossingStrokes[1]};
+bool hiddenPipeRequestsRepair=false;
+try{PipeCrossingBreaks.Apply(hiddenPipeStrokes,new[]{gapLower,gapUpper});}
+catch(PipeHiddenByCrossingException failure)
+{
+    hiddenPipeRequestsRepair=failure.SourceId==gapLower.Handle&&failure.Obstacle==gapUpper.Handle;
+}
+Assert(hiddenPipeRequestsRepair,"A gap that would erase the whole short pipe requests layout repair with both handles");
 var gapSupport=supportPart with{Handle="gap-support",Ports=new[]{new Port("S1",new(500,0,0),new(0,0,1))}};
 var gapSupportGlyph=new SymbolGlyph("gap-support","","TYPE=SUPPORT,SKEY=SUPD","ProjectSupport",new(50,0),new(4,0),new(0,4),LocalBounds:new[]{new SheetPoint(-.5,-.5),new SheetPoint(.5,-.5),new SheetPoint(.5,.5),new SheetPoint(-.5,.5)});
 bool supportGapRejected=false;
@@ -1094,7 +1177,7 @@ Assert(filteredHardware.Dimensions.Select(d=>d.Millimeters).SequenceEqual(hardwa
 var filteredFlange=SheetPlanner.Build(weldFlangeSnapshot,symbolMap:weldFlangeMap,excludeFlangeHardware:true);
 Assert(filteredFlange.BillOfMaterials.Any(r=>r.Handles.Contains("weld-flange")),"A flange attached only to a pipe remains in the BOM");
 Assert(filteredFlange.Symbols!.Count==weldFlangeScene.Symbols!.Count&&filteredFlange.Welds!.Count==weldFlangeScene.Welds!.Count,"Flange BOM exclusion preserves flange symbols and welds");
-Assert(filteredFlange.Annotations.Any(a=>a.SourceId=="weld-flange"&&a.Role=="position"),"A standalone flange keeps its BOM position");
+Assert(filteredFlange.Annotations.Any(a=>a.SourceId=="weld-flange"&&a.Role=="flange-position"&&a.LeaderKnee.HasValue),"A standalone flange keeps its BOM position with a leader");
 Assert(filteredFlange.ExcludeFlangeHardware,"BOM exclusion is recorded in the published scene");
 foreach(int turn in Enumerable.Range(0,4))
 {
@@ -1163,9 +1246,10 @@ var fgbJoint=new Part("test.dwg","FGJ","AcPpDb3dConnector","L1",new[]{new Port("
 var fgbSnapshot=weldFlangeSnapshot with{Parts=weldFlangeSnapshot.Parts.Append(fgbJoint).ToArray(),Connections=weldFlangeSnapshot.Connections.Append(new Connection("FGJ","S2","weld-flange","S1")).ToArray(),Accessories=new[]{Accessory("FGJ#gasket","FGJ","Gasket","1"),Accessory("FGJ#bolts","FGJ","BoltSet","8")}};
 var fgbScene=SheetPlanner.Build(fgbSnapshot,symbolMap:weldFlangeMap);
 int flangeNumber=fgbScene.BillOfMaterials.Single(r=>r.Kind=="Flange").Position,boltNumber=fgbScene.BillOfMaterials.Single(r=>r.Kind=="BoltSet").Position,gasketNumber=fgbScene.BillOfMaterials.Single(r=>r.Kind=="Gasket").Position;
-Assert(fgbScene.Annotations.Any(a=>a.Role=="position-group"&&a.Text==$"{flangeNumber},{boltNumber},{gasketNumber}"),"Flange, bolt set and gasket share their current BOM numbers in the requested order");
-Assert(!fgbScene.Annotations.Any(a=>a.Role=="position"&&a.SourceId=="weld-flange"),"Grouped flange position replaces its single numeric label");
-Assert(SheetPlanner.Build(fgbSnapshot,symbolMap:weldFlangeMap,excludeFlangeHardware:true).Annotations.Any(a=>a.Role=="position-group"),"A standalone flange keeps its grouped hardware position");
+Assert(fgbScene.Annotations.Any(a=>a.Role=="flange-position"&&a.LeaderKnee.HasValue&&a.Text==$"{flangeNumber},{boltNumber},{gasketNumber}"),"Flange, bolt set and gasket share their current BOM numbers in the requested order");
+Assert(fgbScene.Annotations.Count(a=>a.Role=="flange-position"&&a.SourceId=="weld-flange")==1,
+    "The flange hardware group uses one leader for the assembly");
+Assert(SheetPlanner.Build(fgbSnapshot,symbolMap:weldFlangeMap,excludeFlangeHardware:true).Annotations.Any(a=>a.Role=="flange-position"&&a.LeaderKnee.HasValue),"A standalone flange keeps its grouped hardware position with a leader");
 Part KitPart(string handle,string kind,int start,int end,string firstEnd="FL",string secondEnd="FL",string definition="")=>
     new("test.dwg",handle,kind==""?"AcPpDb3dConnector":"AcPpDb3dInlineAsset","L1",
         new[]{new Port("S1",new(start,0,0),new(-1,0,0),firstEnd),new Port("S2",new(end,0,0),new(1,0,0),secondEnd)},
@@ -1366,6 +1450,30 @@ for(int turn=0;turn<4;turn++)
 {
  var actual=IsoSymbolPlacement.FlangeTransverse(planeSnapshot,planeFlange,new(0,0,1),turn);var expected=IsometricProjection.Project(new(0,1,0),quarterTurns:turn);
  Near(actual.X*expected.Y-actual.Y*expected.X,0);
+}
+var elevationAnchor=new SheetPoint(48,97);
+var elevationMark=new Annotation("level","elevation",elevationAnchor,"ОТМ. +4.828*",Anchor:elevationAnchor);
+var elevationDimension=new PipeDimension("dim",new(33,70),new(33,120),50,"overall","chain",
+    new(61,70),new(1,0),TextPosition:new(64,73));
+var elevationStrokes=new List<Stroke>();
+var placedElevation=AnnotationPlacement.Place(new[]{elevationMark},elevationStrokes,Array.Empty<SymbolGlyph>(),new[]{elevationDimension}).Single();
+var elevationDimensionSegments=DimensionRouting.GetSegments(new[]{elevationDimension});
+Assert(placedElevation.Anchor==elevationAnchor&&elevationStrokes.Count==2&&!elevationStrokes.Any(stroke=>
+    elevationDimensionSegments.Any(segment=>DimensionRouting.CheckCross(new(stroke.Points[0],stroke.Points[1],false),segment))),
+    "Elevation leader and shelf clear dimension lines when space is available");
+var referenceAnchor=new SheetPoint(140,160);
+var referenceDimension=new PipeDimension("nearby",new(60,135),new(245,135),625,"overall","chain",
+    new(60,200),new(0,1),TextPosition:new(152,203));
+var referenceField=new AnnotationPlacement.Box(60,135,245,200);
+foreach(string role in new[]{"external-line","continuation"})
+{
+    var reference=new Annotation("ref",role,referenceAnchor,"см. 050-HCD003-LS016C-HN\nОТМ. +0.820*",Anchor:referenceAnchor);
+    var referenceStrokes=new List<Stroke>();
+    var placed=AnnotationPlacement.Place(new[]{reference},referenceStrokes,Array.Empty<SymbolGlyph>(),new[]{referenceDimension}).Single();
+    var shelf=referenceStrokes.Single(stroke=>stroke.Role=="elevation-shelf");
+    Assert(placed.Anchor==referenceAnchor&&!AnnotationPlacement.Bounds(placed).Overlaps(referenceField)&&
+        !AnnotationPlacement.Hits(shelf.Points[0],shelf.Points[1],referenceField),
+        $"A {role} preserves its anchor and puts its text and shelf outside the dimension field");
 }
 var remoteLabels=AnnotationPlacement.Place(new[]{new Annotation("remote-valve","valve-tag",new(100,100),"GV-TEST",Anchor:new(100,100)),new Annotation("remote-level","elevation",new(180,100),"ОТМ. +1.055",Anchor:new(180,100))},new List<Stroke>(),Array.Empty<SymbolGlyph>(),Array.Empty<PipeDimension>());
 Assert(remoteLabels.All(a=>a.Anchor is {} anchor&&a.LeaderKnee is {} knee&&Math.Sqrt(Math.Pow(knee.X-anchor.X,2)+Math.Pow(knee.Y-anchor.Y,2))>=9.99),"Valve and elevation shelves are moved away from their geometry");var junctionStrokes=new List<Stroke>{new("A","insulation",new SheetPoint[]{new(-20,3),new(20,3)}),new("B","insulation",new SheetPoint[]{new(3,0),new(3,20)})};
@@ -1625,6 +1733,12 @@ double DipLegLength(Part leg)=>Math.Abs(dipLayout.Project(leg.Ports[0].Position,
     dipLayout.Project(leg.Ports[1].Position,leg.Handle).Y);
 Assert(DipLegLength(dipLeft)<=20&&Math.Abs(DipLegLength(dipLeft)-DipLegLength(dipRight))<.01,
     "Symmetric return legs stay compact and level even when clearance requests a unilateral extension");
+double DipPaperWidth(SchematicLayout layout)=>Math.Abs(layout.Project(dipLeft.Ports[0].Position,dipLeft.Handle).X-
+    layout.Project(dipRight.Ports[0].Position,dipRight.Handle).X);
+var widerDipLayout=new SchematicLayout(dip,fixedScale:.2,pipeExtensions:new Dictionary<string,double>{{dipBend.Handle,20}});
+Assert(DipPaperWidth(dipLayout)>=2*IsoAdvancedSettings.Current.DimensionClearance&&
+    DipPaperWidth(widerDipLayout)>DipPaperWidth(dipLayout)+15&&
+    returnDimensions.Single().Millimeters==80,"The return bend may widen on paper for dimension clearance without changing its real dimension");
 IsoBlockDefinition OutletBend(string name,double rise)=>new(name,
     new Dictionary<string,SheetPoint>{{"Port1",new(0,-rise)},{"Port2",new(5,0)},{"CenterPoint",new(0,0)}},
     new(0,-rise),new(5,0));
@@ -1728,6 +1842,18 @@ Assert(SheetBom.RemoveRepeatedStandards("Опора-ОСТ 36-146-88","ОСТ 36
     "Remove duplicate OST and its delimiter");
 Assert(SheetBom.RemoveRepeatedStandards("Отвод ГОСТ 17375-2001","GV-110")=="Отвод ГОСТ 17375-2001",
     "Keep the standard when the designation is a tag");
+var fittingParts=ksnSnapshot.Parts.Where(p=>p.Handle is "FCA" or "103D" or "1010" or "1083").ToArray();
+var fittingStandard=SheetBom.Build(fittingParts,null,excludeFlangeHardware:true,instrumentCalloutsOnly:true).Rows.Single();
+Assert(fittingStandard.Designation=="ГОСТ 17375-2001"&&fittingStandard.Quantity==4&&
+    !fittingStandard.Description.Contains("17375-2001"),"The KSN010 elbow uses the size description standard once in the designation");
+var familyStandardPart=fittingParts[0] with{Properties=new Dictionary<string,string>
+{
+    ["PnPClassName"]="Support",["PartSizeLongDesc"]="Опора 219-КХ-А11-ВСт3пс",
+    ["PartFamilyLongDesc"]="Опора корпусная приварная (КХ)-А11-ВСт3пс по ОСТ 36-146-88"
+}};
+var familyStandard=SheetBom.Build(new[]{familyStandardPart},null,excludeFlangeHardware:true,instrumentCalloutsOnly:true).Rows.Single();
+Assert(familyStandard.Designation=="ОСТ 36-146-88"&&familyStandard.Description=="Опора 219-КХ-А11-ВСт3пс",
+    "The family description supplies the standard when the size description omits it");
 Console.WriteLine($"Passed {checks} checks.");
 
 

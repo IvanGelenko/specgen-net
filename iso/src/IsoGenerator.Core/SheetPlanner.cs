@@ -26,6 +26,8 @@ public sealed record SheetScene(string Line, IReadOnlyList<Stroke> Strokes, IRea
 public static class SheetPlanner
 {
     static string Get(Part p,string name) => p.Properties.TryGetValue(name,out var value)?value:"";
+    static bool IsFlange(Part part)=>part.Component is ComponentKind.Flange or ComponentKind.BlindFlange||
+        IsoDefinition.Parse(part.SymbolDefinition).Type.StartsWith("FLANGE",StringComparison.Ordinal);
     static Port[] Ends(Part p)=>p.Ports.Where(q=>q.Name.StartsWith("S",StringComparison.OrdinalIgnoreCase)).ToArray();
     static ModelPoint Sub(ModelPoint a,ModelPoint b)=>new(a.X-b.X,a.Y-b.Y,a.Z-b.Z);
     static ModelPoint Add(ModelPoint a,ModelPoint b)=>new(a.X+b.X,a.Y+b.Y,a.Z+b.Z);
@@ -64,6 +66,8 @@ public static class SheetPlanner
         {
             projectionSource=p.Handle;
             var ends=Ends(p);var kind=p.Component;
+            bool flange=IsFlange(p);
+            string positionRole=flange?"flange-position":"position";
             if(instrumentCalloutsOnly&&BomCategories.Classify(p)==BomCategory.Instruments)
             {
                 if(ends.Length==0)throw new InvalidDataException($"{p.Handle}: у КИП нет точки подключения");
@@ -84,7 +88,7 @@ public static class SheetPlanner
                         var point=Project(port.Position);double dx=point.X-placeholderCenter.X,dy=point.Y-placeholderCenter.Y,reach=Math.Max(Math.Abs(dx),Math.Abs(dy));
                         if(reach>5.01)strokes.Add(new(p.Handle,"missing-connection",new[]{point,new SheetPoint(placeholderCenter.X+dx*5/reach,placeholderCenter.Y+dy*5/reach)}));
                     }
-                    if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,"position",new(placeholderCenter.X+7,placeholderCenter.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:placeholderCenter,NearbyAnchors:ends.Select(e=>Project(e.Position)).ToArray()));
+                    if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,positionRole,new(placeholderCenter.X+7,placeholderCenter.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:placeholderCenter,NearbyAnchors:flange?null:ends.Select(e=>Project(e.Position)).ToArray()));
                     if(BomCategories.Classify(p)==BomCategory.Supports)
                     {string type=Get(p,"underSupportType").Trim();if(type.Any(char.IsLetterOrDigit)){var anchor=Project(ends[0].Position);labels.Add(new(p.Handle,"support-type",anchor,type,Anchor:anchor));}}
                     string reason=symbolMap is null?"отсутствует библиотека проекта":block is null?"не найдено сопоставление SKEY":
@@ -118,7 +122,7 @@ public static class SheetPlanner
                     terminal=IsoSymbolPlacement.Terminal(p,mapped,symbolMap.Catalog,Project(ends[0].Position),quarterTurns,transverse);
                 }
                 symbols.Add(terminal);
-                var origin=terminal.Origin;if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,"position",new(origin.X+2,origin.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:origin));
+                var origin=terminal.Origin;if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,positionRole,new(origin.X+2,origin.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:origin));
                 continue;
             }
             if(ends.Length<2)throw new InvalidDataException($"{p.Handle}: у компонента нет читаемых портов");
@@ -231,7 +235,7 @@ public static class SheetPlanner
                     warnings.Add($"{p.Handle}: live port length {length:F3} differs from stored Length {declared:F3}; live geometry used");
                 // Dimensions are assembled across connected components after geometry planning.
             }
-            if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,"position",new(c.X+2,c.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:c,NearbyAnchors:kind==ComponentKind.Pipe?new[]{.1,.2,.35,.65,.8,.9}.Select(t=>{var pa=Project(a);var pb=Project(b);return new SheetPoint(pa.X+(pb.X-pa.X)*t,pa.Y+(pb.Y-pa.Y)*t);}).ToArray():ends.Select(e=>Project(e.Position)).SelectMany(e=>new[]{e,new SheetPoint((e.X+c.X)/2,(e.Y+c.Y)/2)}).ToArray()));
+            if(positions.ContainsKey(p.Handle))labels.Add(new(p.Handle,positionRole,new(c.X+2,c.Y+3),positions[p.Handle].ToString(CultureInfo.InvariantCulture),Anchor:c,NearbyAnchors:flange?null:kind==ComponentKind.Pipe?new[]{.1,.2,.35,.65,.8,.9}.Select(t=>{var pa=Project(a);var pb=Project(b);return new SheetPoint(pa.X+(pb.X-pa.X)*t,pa.Y+(pb.Y-pa.Y)*t);}).ToArray():ends.Select(e=>Project(e.Position)).SelectMany(e=>new[]{e,new SheetPoint((e.X+c.X)/2,(e.Y+c.Y)/2)}).ToArray()));
         }
         foreach(var valve in physical.Where(p=>IsoAdvancedSettings.Current.ShowValveIdentifierLeaders&&p.Component==ComponentKind.Valve))
         {
@@ -248,7 +252,7 @@ public static class SheetPlanner
             if(!snapshot.Parts.Any(p=>p.Handle==jointHardware.Key))continue;
             var joint=snapshot.Parts.Single(p=>p.Handle==jointHardware.Key);
             var neighbors=snapshot.Connections.Where(c=>c.FirstHandle==joint.Handle||c.SecondHandle==joint.Handle).Select(c=>c.FirstHandle==joint.Handle?c.SecondHandle:c.FirstHandle).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var flanges=physical.Where(p=>neighbors.Contains(p.Handle)&&positions.ContainsKey(p.Handle)&&(p.Component is ComponentKind.Flange or ComponentKind.BlindFlange||IsoDefinition.Parse(p.SymbolDefinition).Type.StartsWith("FLANGE",StringComparison.Ordinal))).OrderBy(p=>p.Component==ComponentKind.Flange?0:1).ThenBy(p=>p.Handle,StringComparer.Ordinal).ToArray();
+            var flanges=physical.Where(p=>neighbors.Contains(p.Handle)&&positions.ContainsKey(p.Handle)&&IsFlange(p)).OrderBy(p=>p.Component==ComponentKind.Flange?0:1).ThenBy(p=>p.Handle,StringComparer.Ordinal).ToArray();
             var bolts=jointHardware.Where(p=>BomCategories.Classify(p)==BomCategory.Fasteners).Select(p=>positions[p.Handle]).Distinct().OrderBy(n=>n);
             var gaskets=jointHardware.Where(p=>BomCategories.Classify(p)==BomCategory.Gaskets).Select(p=>positions[p.Handle]).Distinct().OrderBy(n=>n);
             string text=string.Join(",",flanges.Select(p=>positions[p.Handle]).Distinct().Concat(bolts).Concat(gaskets));
@@ -260,8 +264,10 @@ public static class SheetPlanner
             var flangeGlyph=symbols.FirstOrDefault(g=>g.SourceId==owner.Handle&&g.Variant.Length==0);
             if(flangeGlyph is not null){var bounds=SymbolFootprint.Corners(flangeGlyph);anchor=new((bounds.Min(p=>p.X)+bounds.Max(p=>p.X))/2,(bounds.Min(p=>p.Y)+bounds.Max(p=>p.Y))/2);}
             var flangeHandles=flanges.Select(p=>p.Handle).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            labels.RemoveAll(a=>a.Role=="position"&&flangeHandles.Contains(a.SourceId));
-            labels.Add(new(owner.Handle,"position-group",new(anchor.X+2,anchor.Y+3),text,Anchor:anchor,NearbyAnchors:points));
+            labels.RemoveAll(a=>a.Role=="flange-position"&&flangeHandles.Contains(a.SourceId));
+            bool taggedFlange=flanges.Length>0;
+            labels.Add(new(owner.Handle,taggedFlange?"flange-position":"position-group",
+                new(anchor.X+2,anchor.Y+3),text,Anchor:anchor,NearbyAnchors:taggedFlange?null:points));
         }
         projectionSource=null;
         InsulationPlanner.Add(snapshot,Project,symbols,strokes,layout.Project,layout.Topology);

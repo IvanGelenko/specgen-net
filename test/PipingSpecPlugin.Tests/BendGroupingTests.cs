@@ -5,7 +5,7 @@ using Xunit;
 namespace PipingSpecPlugin.Tests;
 
 // Bends whose Д1/Д2 tails are swapped (same bend routed the other way) and
-// whose computed arc length differs only by float noise are ONE procurement
+// whose full cut length differs only by float noise are ONE procurement
 // item and must land on one spec row.
 public class BendGroupingTests
 {
@@ -64,14 +64,15 @@ public class BendGroupingTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void BendSpecShowsArcAndMovesPipeStandardToDesignation(bool foldBends)
+    public void BendSpecShowsFullLengthWithTailsAndMovesPipeStandardToDesignation(bool foldBends)
     {
-        var bend = Bend(1, R("40", "180", "100", "100", "325.6637"));
+        var bend = Bend(1, R("40", "180", "100", "100", "325.6637"), "325.6637");
         bend.DesignStd = "ГОСТ 8733-74";
         var options = new SpecBuilderOptions { IncludePipeBendsAsPipe = foldBends };
         var row = Assert.Single(new SpecRowBuilder(options).Build(new[] { bend }));
         Assert.Equal("ИЗГИБ ТРУБЫ, R40, α=180°, L=325.6637, Труба 25х4 В 20 ГОСТ 8733-74", row.Name);
         Assert.Equal("ГОСТ 8734-75", row.TypeMark);
+        Assert.Equal(foldBends ? 0.4 : 1, row.Qty);
         Assert.Equal(row.TypeMark, SpecTemplateWriter.SpecRowCells(1, row)[2]);
     }
 

@@ -1,6 +1,7 @@
 using IsoGenerator.Publishing;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf.IO;
+if(args is ["--diagnostics"]){IsoDiagnosticChecks.Run();return;}
 if(args is ["--retention"])
 {
     IsoJobRetentionChecks.Run();

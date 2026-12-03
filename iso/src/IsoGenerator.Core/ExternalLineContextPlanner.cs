@@ -66,6 +66,17 @@ internal static class ExternalLineContextPlanner
                         if(library is not null)symbols.Add(IsoSymbolPlacement.Corner(part,block!,map!.Catalog!,located[ends[0].Name],atCorner,located[ends[1].Name]) with{Context=true});
                         else strokes.Add(new(part.Handle,"context-external-elbow",new[]{entry.At,atCorner,located[ends[j].Name]}));
                     }
+                    else if(part.Component==ComponentKind.Tee&&PipelineTopology.TeeAxes(ends) is {} tee&&ends.Contains(inlet))
+                    {
+                        const double leg=12;
+                        var center=Along(entry.At,Sub(tee.Center,inlet.Position),leg);
+                        foreach(var port in ends)
+                        {
+                            var point=port==inlet?entry.At:Along(center,Sub(port.Position,tee.Center),leg);
+                            located[port.Name]=point;
+                            if(point!=center)strokes.Add(new(part.Handle,"context-external-pipe",new[]{center,point}));
+                        }
+                    }
                     else
                     {
                         double length=12;

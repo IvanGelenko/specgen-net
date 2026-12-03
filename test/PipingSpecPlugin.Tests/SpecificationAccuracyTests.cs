@@ -9,6 +9,123 @@ namespace PipingSpecPlugin.Tests;
 
 public class SpecificationAccuracyTests
 {
+    // Measured records from the active DWG: pipe 476, bend 10D9E,
+    // bolt set of connector 259D and instrument 3928.
+    [Theory]
+    [InlineData("5", false)]
+    [InlineData("0.1968503937", true)]
+    public void WallThicknessIsComparedInPhysicalUnits(string imperialWall, bool sameWall)
+    {
+        var metric = Pipe(1, "200");
+        metric.PartSizeLongDesc = "Труба 89x5п ГОСТ 8732-2025/В 09Г2С ГОСТ 8731-2025";
+        metric.NominalDiameter = "80";
+        metric.DesignStd = "ГОСТ 8732-2025";
+        metric.Material = "09Г2С";
+        metric.WallThickness = "5";
+        metric.LinearWeight = "10.358";
+        var imperial = metric.Clone();
+        imperial.PnPID = 2;
+        imperial.Length = "100";
+        imperial.LengthUnit = "in";
+        imperial.WallThickness = imperialWall;
+
+        var straight = new SpecRowBuilder().Build(new[] { metric, imperial });
+        Assert.Equal(sameWall ? 1 : 2, straight.Count);
+        imperial.PnPClassName = "PipeBend";
+        imperial.PartSizeLongDesc = "Гиб трубы 89x5";
+        var folded = new SpecRowBuilder(new() { IncludePipeBendsAsPipe = true, Topology = Graph() })
+            .Build(new[] { metric, imperial });
+        Assert.Equal(sameWall ? 1 : 2, folded.Count);
+        Assert.Equal(sameWall ? 2.8 : 0.2, Assert.Single(folded, row => row.Name == metric.PartSizeLongDesc).Qty);
+    }
+
+    [Theory]
+    [InlineData("0.453429", "KG", 0.675)]
+    [InlineData("0.453429", "KG/M", 0.675)]
+    [InlineData("0.6", "KG", 0.6)]
+    public void LiveBendMassChecksUnitsAndRecognizesTheUnconvertedPlantWeight(
+        string weight, string weightUnit, double expected)
+    {
+        var bend = Bend(2);
+        bend.Length = "325.66370614359175";
+        bend.Weight = weight;
+        bend.WeightUnit = weightUnit;
+        bend.LinearWeight = "1.3923223603999024";
+        bend.LinearWeightUnit = "LB/FT";
+        var row = Assert.Single(new SpecRowBuilder().Build(new[] { bend }));
+        Assert.Equal(expected, row.Weight);
+    }
+
+    [Fact]
+    public void LiveBendWithAlreadyConvertedLinearMassRepairsStaleTotal()
+    {
+        // 118F3: the current linear mass is metric, the stored total still
+        // reflects the old unconverted value.
+        var bend = Bend(2);
+        bend.Length = "341.3716694115407";
+        bend.Weight = "0.475299";
+        bend.WeightUnit = "kg";
+        bend.LinearWeight = "2.072";
+        bend.LinearWeightUnit = "кг/м";
+        var row = Assert.Single(new SpecRowBuilder().Build(new[] { bend }));
+        Assert.Equal(0.707, row.Weight);
+    }
+
+    [Fact]
+    public void BendWithUnknownNominalDiameterKeepsItsOwnLength()
+    {
+        var pipe = Pipe(1);
+        pipe.NominalDiameter = "";
+        var bend = Bend(2);
+        bend.NominalDiameter = "не указано";
+        var rows = new SpecRowBuilder(new() { IncludePipeBendsAsPipe = true, Topology = Graph() })
+            .Build(new[] { pipe, bend });
+        Assert.Equal(1, Assert.Single(rows, row => row.Name == pipe.PartSizeLongDesc).Qty);
+        Assert.Equal(0.5, Assert.Single(rows, row => row.Name == bend.PartSizeLongDesc).Qty);
+    }
+
+    [Fact]
+    public void PipeWithInvalidLinearUnitUsesItsValidTotalMass()
+    {
+        var pipe = Pipe(1, "2000");
+        pipe.Weight = "20";
+        pipe.LinearWeightUnit = "invalid";
+        var builder = new SpecRowBuilder();
+        var row = Assert.Single(builder.Build(new[] { pipe }));
+        Assert.Equal(10, row.Weight);
+        Assert.Contains(builder.ReviewItems, item => item.Reason.Contains("полная масса"));
+    }
+
+    [Theory]
+    [InlineData("4", null, 4)]
+    [InlineData(null, "4", 4)]
+    public void BoltSetUsesItsExplicitBoltCountBeforeGenericQuantity(
+        string numberInSet, string numBolts, int expected)
+    {
+        var bolt = PartPropertyReader.Build(1, new Dictionary<string, string>
+        {
+            ["PnPClassName"] = "BoltSet", ["PartCategory"] = "Fasteners",
+            ["PartSizeLongDesc"] = "Крепежный комплект АМ16х90",
+            ["NumberInSet"] = numberInSet, ["NumBolts"] = numBolts, ["Quantity"] = "1",
+        });
+        Assert.Equal(expected, Assert.Single(new SpecRowBuilder().Build(new[] { bolt })).Qty);
+    }
+
+    [Theory]
+    [InlineData("Instruments")]
+    [InlineData("Miscellaneous")]
+    public void ExclusionRecognizesLiveInstrumentEvenWithWrongCatalogueCategory(string category)
+    {
+        var instrument = new PartRecord
+        {
+            PnPID = 1, PnPClassName = "Instrument", PartCategory = category,
+            PartSizeLongDesc = "Датчик давления, фланцевый, DN 25, PN 16, C",
+        };
+        var builder = new SpecRowBuilder(new() { ExcludeValvesAndInstruments = true });
+        Assert.Empty(builder.Build(new[] { instrument }));
+        Assert.Empty(builder.ReviewItems);
+    }
+
     [Fact]
     public void NewAndExistingSettingsExcludeValvesAndInstrumentsByDefault()
     {
@@ -274,6 +391,67 @@ public class SpecificationAccuracyTests
         var row = Assert.Single(builder.Build(new[] { Pipe(1), bend }));
         Assert.Equal(1.5, row.Qty);
         Assert.Equal(13.333, row.Weight);
+    }
+
+    [Theory]
+    [InlineData("ГОСТ 8734-75", true)]
+    [InlineData("ГОСТ 8732-78", false)]
+    public void FoldUsesPipeStandardFromBendDescription(string pipeStandard, bool compatible)
+    {
+        var pipe = Pipe(1);
+        pipe.DesignStd = pipeStandard;
+        var bend = Bend(2);
+        bend.DesignStd = "ГОСТ 8733-74";
+        bend.PartSizeLongDesc = "Изгиб трубы, Труба 100х4 ГОСТ 8734-75/В 20 ГОСТ 8733-74";
+        var builder = new SpecRowBuilder(new() { IncludePipeBendsAsPipe = true, Topology = Graph() });
+        var rows = builder.Build(new[] { pipe, bend });
+        Assert.Equal(compatible ? 1 : 2, rows.Count);
+        Assert.Equal(compatible ? 1.5 : 1, Assert.Single(rows, row => row.Name == "Pipe DN100").Qty);
+    }
+
+    [Fact]
+    public void BendUsesTheSameTotalMassInAllOutputModes()
+    {
+        var bend = Bend(2);
+        bend.Weight = "20";
+        var pieces = Assert.Single(new SpecRowBuilder().Build(new[] { bend }));
+        var orphan = Assert.Single(new SpecRowBuilder(new() { IncludePipeBendsAsPipe = true }).Build(new[] { bend }));
+        var folded = Assert.Single(new SpecRowBuilder(new() { IncludePipeBendsAsPipe = true, Topology = Graph() })
+            .Build(new[] { Pipe(1), bend }));
+        Assert.Equal(20, pieces.Weight);
+        Assert.Equal(40, orphan.Weight);
+        Assert.Equal(20, folded.Weight);
+    }
+
+    [Fact]
+    public void PartiallyKnownMassIsBlankInTheDocument()
+    {
+        var missing = Pipe(2);
+        missing.LinearWeight = null;
+        var builder = new SpecRowBuilder();
+        var row = Assert.Single(builder.Build(new[] { Pipe(1), missing }));
+        Assert.Equal(2, row.Qty);
+        Assert.Equal("", SpecTemplateWriter.SpecRowCells(1, row)[7]);
+        Assert.Contains(builder.ReviewItems, item => item.PnPID == 2);
+    }
+
+    [Theory]
+    [InlineData("Existing", "L1", true)]
+    [InlineData("New", "L2", true)]
+    [InlineData("New", "L1", false)]
+    public void CompanionExclusionOnlyAppliesToValvesOfSelectedStatusAndLine(
+        string valveStatus, string valveLine, bool keepFlange)
+    {
+        var valve = new PartRecord { PnPID = 1, PartCategory = "Valves", Status = valveStatus, LineNumberTag = valveLine };
+        var joint = new PartRecord { PnPID = 2, PnPClassName = "P3dConnector", Status = "New" };
+        var flange = new PartRecord { PnPID = 3, PartCategory = "Flanges", Status = "New", LineNumberTag = "L1", Weight = "1" };
+        var graph = new Dictionary<int, List<int>> { [1] = new() { 2 }, [2] = new() { 1, 3 } };
+        var builder = new SpecRowBuilder(new()
+        {
+            ExcludeValveCompanions = true, ExcludeValvesAndInstruments = true,
+            Statuses = new[] { "New" }, Lines = new[] { "L1" }, Topology = graph,
+        });
+        Assert.Equal(keepFlange, builder.Build(new[] { valve, joint, flange }).Any(row => row.Category == "Flanges"));
     }
 
     [Fact] public void FoldedBendWithoutMassRequestsReview()

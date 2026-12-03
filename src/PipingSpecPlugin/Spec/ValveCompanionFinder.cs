@@ -7,7 +7,8 @@ namespace PipingSpecPlugin.Spec
     public static class ValveCompanionFinder
     {
         public static HashSet<int> Discover(IList<PartRecord> records,
-                                           Dictionary<int, List<int>> topology)
+                                           IDictionary<int, List<int>> topology,
+                                           Predicate<PartRecord> includeValve = null)
         {
             var excluded = new HashSet<int>();
             if (records == null || topology == null) return excluded;
@@ -19,6 +20,7 @@ namespace PipingSpecPlugin.Spec
             foreach (var valve in byId.Values)
             {
                 if (CategoryClassifier.Normalize(valve) != "Valves"
+                    || (includeValve != null && !includeValve(valve))
                     || !topology.TryGetValue(valve.PnPID, out var neighbours))
                     continue;
 

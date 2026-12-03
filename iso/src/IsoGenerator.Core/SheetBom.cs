@@ -57,18 +57,31 @@ internal static class SheetBom
     }
     static string Get(Part part,string name)=>part.Properties.GetValueOrDefault(name,"");
 
+    static string Standard(Part part)
+    {
+        string standard=Get(part,"DesignStd").Trim();
+        if(standard.Length>0)return standard;
+        foreach(string field in new[]{"PartSizeLongDesc","PartFamilyLongDesc"})
+        {
+            var standards=BomStandard.Matches(Get(part,field)).Select(match=>match.Value)
+                .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+            if(standards.Length==1)return standards[0];
+        }
+        return "";
+    }
+
     internal static (IReadOnlyList<BomRow> Rows,IReadOnlyDictionary<string,int> Positions) Build(
         IEnumerable<Part> parts,IReadOnlySet<string>? excluded,bool excludeFlangeHardware,bool instrumentCalloutsOnly)
     {
         var rows=new List<BomRow>();var positions=new Dictionary<string,int>();
         foreach(var group in parts
             .Where(p=>BomQuantities.Includes(p,excluded,instrumentCalloutsOnly))
-            .GroupBy(p=>string.Join("\u001f",p.CatalogClass,BomDescription(p),Get(p,"DesignStd"),Get(p,"Size"),Get(p,"WallThickness"),Get(p,"Spec"),Get(p,"Material"),BomCategories.Classify(p)==BomCategory.Fasteners?Get(p,"Length"):"",Get(p,"BoltSize"),BomQuantities.Unit(p,excludeFlangeHardware),PartIdentifier.Read(p))).OrderBy(g=>BomCategories.Classify(g.First())).ThenBy(g=>PartDiameter.Read(g.First())??double.MaxValue).ThenBy(g=>BomCategories.FittingOrder(g.First())).ThenBy(g=>g.Key,StringComparer.Ordinal))
+            .GroupBy(p=>string.Join("\u001f",p.CatalogClass,BomDescription(p),Standard(p),Get(p,"Size"),Get(p,"WallThickness"),Get(p,"Spec"),Get(p,"Material"),BomCategories.Classify(p)==BomCategory.Fasteners?Get(p,"Length"):"",Get(p,"BoltSize"),BomQuantities.Unit(p,excludeFlangeHardware),PartIdentifier.Read(p))).OrderBy(g=>BomCategories.Classify(g.First())).ThenBy(g=>PartDiameter.Read(g.First())??double.MaxValue).ThenBy(g=>BomCategories.FittingOrder(g.First())).ThenBy(g=>g.Key,StringComparer.Ordinal))
         {
             var first=group.First();
             double qty=group.Sum(BomQuantities.Amount);
             int position=rows.Count+1;
-            string standard=Get(first,"DesignStd"),identifier=PartIdentifier.Read(first);
+            string standard=Standard(first),identifier=PartIdentifier.Read(first);
             var description=BomDescription(first);
             string pipeStandard="";
             if(first.CatalogClass=="PipeBend")

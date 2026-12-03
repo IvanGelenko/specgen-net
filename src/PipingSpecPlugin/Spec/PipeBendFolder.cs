@@ -19,9 +19,10 @@ namespace PipingSpecPlugin.Spec
         public string DrawingPath;
         public string Spec;
         public string Material;
+        public string PipeStandard;
         // Same technical identity Compatible() demands for folding — the
         // reroute must not be looser than the fold (null/empty = not set).
-        public double? WallThickness;
+        public double? WallThickness;  // millimetres
         public string Schedule;
         public string PressureClass;
     }
@@ -139,7 +140,8 @@ namespace PipingSpecPlugin.Spec
                         DrawingPath = bend.SourceDwgPath,
                         Spec = (bend.Spec ?? "").Trim(),
                         Material = (bend.Material ?? "").Trim(),
-                        WallThickness = SpecNumber.Parse(bend.WallThickness),
+                        PipeStandard = SpecRowBuilder.PipeStandardOf(bend),
+                        WallThickness = WallThicknessMillimetres(bend),
                         Schedule = (bend.Schedule ?? "").Trim(),
                         PressureClass = (bend.PressureClass ?? "").Trim(),
                     };
@@ -267,11 +269,32 @@ namespace PipingSpecPlugin.Spec
             && (bend.LineNumberTag ?? "") == (pipe.LineNumberTag ?? "")
             && (bend.Material ?? "").Trim() == (pipe.Material ?? "").Trim()
             && (bend.Spec ?? "").Trim() == (pipe.Spec ?? "").Trim()
-            && SpecNumber.Parse(bend.WallThickness) == SpecNumber.Parse(pipe.WallThickness)
+            && string.Equals(SpecRowBuilder.PipeStandardOf(bend), SpecRowBuilder.PipeStandardOf(pipe),
+                System.StringComparison.OrdinalIgnoreCase)
+            && WallThicknessMillimetres(bend) == WallThicknessMillimetres(pipe)
             && (bend.Schedule ?? "").Trim() == (pipe.Schedule ?? "").Trim()
             && (bend.PressureClass ?? "").Trim() == (pipe.PressureClass ?? "").Trim()
             && (bend.NominalUnit ?? "").Trim().ToLowerInvariant() == (pipe.NominalUnit ?? "").Trim().ToLowerInvariant()
-            && System.Math.Round(ParseDouble(bend.NominalDiameter), 3) == System.Math.Round(ParseDouble(pipe.NominalDiameter), 3);
+            && PositiveNominalDiameter(bend) is double diameter
+            && diameter == PositiveNominalDiameter(pipe);
+
+        static double? PositiveNominalDiameter(PartRecord part)
+        {
+            var value = SpecNumber.Parse(part.NominalDiameter);
+            if (!(value > 0)) return null;
+            var rounded = System.Math.Round(value.Value, 3);
+            return rounded > 0 ? rounded : null;
+        }
+
+        internal static double? WallThicknessMillimetres(PartRecord part)
+        {
+            var thickness = SpecNumber.Parse(part.WallThickness);
+            var metresPerUnit = LengthFactor(part.LengthUnit);
+            if (!thickness.HasValue || !metresPerUnit.HasValue) return null;
+
+            var millimetres = thickness.Value * (metresPerUnit.Value * 1000);
+            return double.IsFinite(millimetres) ? System.Math.Round(millimetres, 6) : null;
+        }
 
         static bool IsPipe(PartRecord r)
             => string.Equals(CategoryClassifier.Normalize(r), "Pipe",

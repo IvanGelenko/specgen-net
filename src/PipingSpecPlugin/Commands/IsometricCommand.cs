@@ -84,7 +84,7 @@ public sealed class IsometricCommand
                     latest.LastIsoOutputDirectory=savedFolder;latest.Save();
                 }
                 catch(System.Exception ex){doc.Editor.WriteMessage("\n[Изометрия] Не удалось запомнить папку: "+ex.Message);}
-            },dialog.QuarterTurns,dialog.ExcludeFlangeHardware,dialog.IgnoreBreakPoints,selectedTemplate,selectedScale,dialog.InstrumentCalloutsOnly,dialog.AutomaticView,documents.Valves,documents.Supports,dialog.TitleDetails.DocumentNumber,dialog.RecalculateLine,selectedMinimum,dialog.AdvancedSettings,report,drawingLines:catalog.DrawingLines());
+            },dialog.QuarterTurns,dialog.ExcludeFlangeHardware,dialog.IgnoreBreakPoints,selectedTemplate,selectedScale,dialog.InstrumentCalloutsOnly,dialog.AutomaticView,documents.Valves,documents.Supports,dialog.TitleDetails.DocumentNumber,dialog.RecalculateLine,selectedMinimum,dialog.AdvancedSettings,report,drawingLines:catalog.DrawingLines(),createDiagnostics:dialog.CreateDiagnostics);
         }
         catch(System.Exception ex){logger.Error(ex.ToString());doc.Editor.WriteMessage("\n[Изометрия] "+ex.Message);System.Windows.Forms.MessageBox.Show(ex.Message,"Изометрии");}
     }

@@ -23,6 +23,17 @@ internal sealed class PipelineTopology
     static ModelPoint Mul(ModelPoint a,double k)=>new(a.X*k,a.Y*k,a.Z*k);
     static double Dot(ModelPoint a,ModelPoint b)=>a.X*b.X+a.Y*b.Y+a.Z*b.Z;
     static ModelPoint Unit(ModelPoint a)=>Mul(a,1/Math.Sqrt(Dot(a,a)));
+    internal static (Port First,Port Second,Port Branch,ModelPoint Center)? TeeAxes(Port[] ports)
+    {
+        if(ports.Length!=3)return null;
+        var pair=(from i in Enumerable.Range(0,3) from j in Enumerable.Range(i+1,2-i)
+            where Dot(Unit(ports[i].Direction),Unit(ports[j].Direction))<-.999 select (i,j)).FirstOrDefault((-1,-1));
+        if(pair.Item1<0)return null;
+        var a=ports[pair.Item1];var b=ports[pair.Item2];
+        var branch=ports[Enumerable.Range(0,3).Single(index=>index!=pair.Item1&&index!=pair.Item2)];
+        var direction=Unit(Sub(b.Position,a.Position));
+        return (a,b,branch,Add(a.Position,Mul(direction,Dot(Sub(branch.Position,a.Position),direction))));
+    }
     // Parallel axes have no single corner and use the return-bend path.
     internal static ModelPoint? ElbowCorner(Part part,Port a,Port b)
     {
@@ -109,11 +120,7 @@ internal sealed class PipelineTopology
             }
             else if(kind==ComponentKind.Tee&&ends.Length==3)
             {
-                var pair=(from i in Enumerable.Range(0,3) from j in Enumerable.Range(i+1,2-i) where Dot(Unit(ends[i].Direction),Unit(ends[j].Direction))<-.999 select (i,j)).FirstOrDefault((-1,-1));
-                if(pair.Item1<0)throw new InvalidDataException($"{p.Handle}: tee has no opposite run ports");
-                var a=ends[pair.Item1];var b=ends[pair.Item2];var branch=ends[Enumerable.Range(0,3).Single(i=>i!=pair.Item1&&i!=pair.Item2)];
-                var dir=Unit(Sub(b.Position,a.Position));
-                var center=Add(a.Position,Mul(dir,Dot(Sub(branch.Position,a.Position),dir)));
+                var (_,_,_,center)=TeeAxes(ends)??throw new InvalidDataException($"{p.Handle}: tee has no opposite run ports");
                 int centerId=NodeAt(center,RouteNodeKind.Axis,p.Handle);
                 foreach(var end in ends)EdgeBetween(Id(end),centerId,p.Handle,kind);
             }

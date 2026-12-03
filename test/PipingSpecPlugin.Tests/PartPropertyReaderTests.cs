@@ -55,7 +55,7 @@ public class PartPropertyReaderTests
         Assert.Equal(1.5,Assert.Single(new SpecRowBuilder().Build(new[]{record})).Qty);
     }
 
-    [Fact] public void BendUsesArcLengthInsteadOfGenericLengthPlaceholder()
+    [Fact] public void BendUsesFullCutLengthInsteadOfGenericLengthPlaceholder()
     {
         var record=PartPropertyReader.Build(1,new Dictionary<string,string>
             {{"PnPClassName","PipeBend"},{"Length","0"},{"CutLength","1500"}});

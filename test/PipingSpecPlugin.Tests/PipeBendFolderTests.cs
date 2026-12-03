@@ -13,6 +13,8 @@ namespace PipingSpecPlugin.Tests
             PnPID = pid,
             PartCategory = "Pipe",
             PnPClassName = "Pipe",
+            NominalDiameter = "50",
+            NominalUnit = "mm",
             Length = mm.ToString(CultureInfo.InvariantCulture),
             LengthUnit = "mm",
         };
@@ -22,6 +24,8 @@ namespace PipingSpecPlugin.Tests
             PnPID = pid,
             PartCategory = "Pipe",
             PnPClassName = "PipeBend",
+            NominalDiameter = "50",
+            NominalUnit = "mm",
             Length = mm.ToString(CultureInfo.InvariantCulture),
             LengthUnit = "mm",
         };

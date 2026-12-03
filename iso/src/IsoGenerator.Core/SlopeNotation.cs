@@ -115,11 +115,10 @@ internal static class SlopeNotation
             if(overall is not null)
             {
                 if(drawnRuns.Contains(overall.ChainId))continue;
-                var delta=Delta(overall.ModelStart!.Value,overall.ModelEnd!.Value);
-                (dx,dy,dz)=(delta.X,delta.Y,delta.Z);
+                (a,b)=(overall.ModelStart!.Value,overall.ModelEnd!.Value);
                 (pa,pb)=(overall.Start,overall.End);
             }
-            if(!AddDeviation(part.Handle,new(dx,dy,dz),pa,pb,turns,strokes,labels))continue;
+            if(!AddDeviation(part.Handle,a,b,pa,pb,turns,strokes,labels,dimensions))continue;
             if(overall is not null)drawnRuns.Add(overall.ChainId);
             redundantElbows.UnionWith(ConnectedElbows(overall?.SourceIds??new[]{part.Handle}));
         }
@@ -128,13 +127,15 @@ internal static class SlopeNotation
             var sources=(run.SourceIds??new[]{run.SourceId}).Select(id=>partsByHandle.GetValueOrDefault(id)).ToArray();
             if(!sources.Any(part=>part?.CatalogClass=="PipeBend")||
                 sources.Any(part=>part is not null&&!part.IsConnector&&part.CatalogClass!="PipeBend"))continue;
-            AddDeviation(run.SourceId,Delta(run.ModelStart!.Value,run.ModelEnd!.Value),run.Start,run.End,turns,strokes,labels);
+            AddDeviation(run.SourceId,run.ModelStart!.Value,run.ModelEnd!.Value,run.Start,run.End,turns,strokes,labels,dimensions);
         }
         labels.RemoveAll(label=>label.Role=="bend-angle"&&redundantElbows.Contains(label.SourceId));
     }
 
-    static bool AddDeviation(string source,ModelPoint delta,SheetPoint start,SheetPoint tip,int turns,List<Stroke> strokes,List<Annotation> labels)
+    static bool AddDeviation(string source,ModelPoint modelStart,ModelPoint modelEnd,SheetPoint start,SheetPoint tip,int turns,
+        List<Stroke> strokes,List<Annotation> labels,IReadOnlyList<PipeDimension> dimensions)
     {
+        var delta=Delta(modelStart,modelEnd);
         var (dx,dy,dz)=delta;
         double length=delta.DistanceTo(default);
         if(length<.001||Math.Max(Math.Abs(dx),Math.Max(Math.Abs(dy),Math.Abs(dz)))/length>Math.Cos(.01*Math.PI/180))return false;
@@ -164,7 +165,12 @@ internal static class SlopeNotation
         strokes.Add(new(source,"slope-right-angle",new[]{qa,new SheetPoint(qa.X+legB.X/lb*square,qa.Y+legB.Y/lb*square),qb}));
         var rise=new ModelPoint(dx-reference.X,dy-reference.Y,elevationPlane?dz:0);
         double riseLength=Math.Sqrt(rise.X*rise.X+rise.Y*rise.Y+rise.Z*rise.Z);
-        AddProjectionLength(source,start,corner,tip,refLength,labels,strokes);
+        string projectionText=ProjectionText(refLength);
+        bool hasSameSize=dimensions.Any(d=>d.ModelStart is {} a&&d.ModelEnd is {} b&&
+            (d.SourceIds??new[]{d.SourceId}).Contains(source,StringComparer.OrdinalIgnoreCase)&&
+            ((a.DistanceTo(modelStart)<.01&&b.DistanceTo(modelEnd)<.01)||
+             (a.DistanceTo(modelEnd)<.01&&b.DistanceTo(modelStart)<.01))&&d.Label.TrimEnd('*')==projectionText);
+        if(!hasSameSize)AddProjectionLength(source,start,corner,tip,refLength,labels,strokes);
         AddProjectionLength(source,corner,tip,start,riseLength,labels,strokes);
         // Position the degree label within the projected angle without drawing a circular dimension.
         double halfAngle=angle*Math.PI/360;
@@ -176,6 +182,8 @@ internal static class SlopeNotation
         labels.Add(new(source,"slope-angle",new(anchor.X-3,anchor.Y+2),angleText+"°",Anchor:anchor));
         return true;
     }
+    static string ProjectionText(double length)=>Math.Round(length,MidpointRounding.AwayFromZero).ToString("0",CultureInfo.InvariantCulture);
+
     static void AddProjectionLength(string source,SheetPoint a,SheetPoint b,SheetPoint opposite,double length,List<Annotation> labels,List<Stroke> strokes)
     {
         if(length<.5)return;
@@ -185,7 +193,7 @@ internal static class SlopeNotation
         if(PipeDimension.ReverseTextAxis(dx,dy)){ux=-ux;uy=-uy;}
         double nx=-uy,ny=ux;
         if((opposite.X-a.X)*nx+(opposite.Y-a.Y)*ny>0){nx=-nx;ny=-ny;}
-        string text=Math.Round(length,MidpointRounding.AwayFromZero).ToString("0",CultureInfo.InvariantCulture);
+        string text=ProjectionText(length);
         var point=new SheetPoint((a.X+b.X)/2+nx*4-ux*text.Length,(a.Y+b.Y)/2+ny*4-uy*text.Length);
         var midpoint=new SheetPoint((a.X+b.X)/2,(a.Y+b.Y)/2);
         strokes.Add(new(source,"slope-projection-dimension",new[]{a,b}));

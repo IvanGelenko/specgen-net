@@ -85,10 +85,12 @@ public static class DimensionRouting
         var overall=rows.FirstOrDefault(d=>d.Role=="overall")??rows[0];var axis=Unit(Sub(overall.End,overall.Start));var n=new SheetPoint(-axis.Y,axis.X);
         if(Dot(n,overall.ExtensionDirection!.Value)<0)n=new(-n.X,-n.Y);
         bool hasChain=rows.Any(d=>d.Role=="chain");
-        var exs=new List<SheetPoint>{overall.ExtensionDirection!.Value};
+        var exs=new List<SheetPoint>{ventDrainAxis??overall.ExtensionDirection!.Value};
         bool vertical=Math.Abs(axis.X)<.05;
-        if(vertical||joinCorner)exs.AddRange(isoAxes.Where(ex=>Math.Abs(Dot(ex,n))>.5&&Math.Abs(Dot(ex,exs[0]))<.999));
-        if(ventDrainAxis is {} hostAxis&&exs.All(ex=>Math.Abs(Dot(ex,hostAxis))<=.99999))exs.Add(hostAxis);
+        // A vent/drain witness uses the connected main's axis. Search both sides
+        // and move neighbouring rows when needed, as for any other constrained chain.
+        if(ventDrainAxis is null&&(vertical||joinCorner))
+            exs.AddRange(isoAxes.Where(ex=>Math.Abs(Dot(ex,n))>.5&&Math.Abs(Dot(ex,exs[0]))<.999));
         // Try only the nearest lanes for alternate witness directions.
 
         var source=rows.SelectMany(d=>d.SourceIds??new[]{d.SourceId}).ToHashSet(StringComparer.OrdinalIgnoreCase);

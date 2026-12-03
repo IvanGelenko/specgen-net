@@ -87,12 +87,20 @@ public sealed class SchematicLayout
         double minimumPipeLength=execution?.MinimumPipeLength??10;
         var dipLengths=new Dictionary<int,double>();
         var dipPairs=new List<(int Left,int Right,double LeftRise,double RightRise,double MinRise,double MaxRise)>();
+        var returnWidths=new Dictionary<int,double>();
+        var returnWidthExtensions=new Dictionary<int,double>();
         for(int i=0;i<graph.Edges.Count;i++)
         {
             var cross=graph.Edges[i];
             var first=graph.Nodes[cross.A];var second=graph.Nodes[cross.B];
             if(cross.Kind!=ComponentKind.Elbow||first.Kind!=RouteNodeKind.Axis||second.Kind!=RouteNodeKind.Axis||
-               Math.Abs(first.Point.Z-second.Point.Z)>.01||parts[cross.Source].CatalogClass!="PipeBend")continue;
+               parts[cross.Source].CatalogClass!="PipeBend"||cycleSolver.UsesEdge(i))continue;
+            if(pipeExtensions is not null&&pipeExtensions.TryGetValue(cross.Source,out double extension)&&extension>0)
+                returnWidthExtensions[i]=extension;
+            if(Math.Abs(first.Point.Z-second.Point.Z)>.01)continue;
+            var transverse=IsometricProjection.Project(second.Point,first.Point,quarterTurns);
+            if(Math.Abs(transverse.X)<.001)continue;
+            double paperSlope=transverse.Y/transverse.X;
             var left=DipLeg(cross.A);var right=DipLeg(cross.B);
             if(left is not {} a||right is not {} b||a.Edge==b.Edge||
                Math.Abs(a.Top.Z-b.Top.Z)>.01||Math.Abs(a.Bottom.Z-b.Bottom.Z)>.01||
@@ -113,6 +121,10 @@ public sealed class SchematicLayout
             upperBounds[a.Edge]=maxRise-a.SymbolRise;
             upperBounds[b.Edge]=maxRise-b.SymbolRise;
             dipPairs.Add((a.Edge,b.Edge,a.SymbolRise,b.SymbolRise,minRise,maxRise));
+            double screenFraction=Math.Abs(transverse.X)/Math.Sqrt(transverse.X*transverse.X+transverse.Y*transverse.Y);
+            var tuning=IsoAdvancedSettings.Current;
+            double dimensionRoom=2*tuning.DimensionClearance+tuning.DimensionTextHeight+2*tuning.ArrowSize;
+            returnWidths[i]=Math.Max(SymbolLength(cross),dimensionRoom/screenFraction);
 
             (int Edge,ModelPoint Bottom,ModelPoint Top,double OutletElevation,double SymbolRise)? DipLeg(int corner)
             {
@@ -126,15 +138,29 @@ public sealed class SchematicLayout
                 if(top.Z<=bottom.Z+.01||bottom.Z<=lowCorner.Z||
                    Math.Abs(bottom.X-lowCorner.X)>.01||Math.Abs(bottom.Y-lowCorner.Y)>.01||
                    Math.Abs(top.X-bottom.X)>.01||Math.Abs(top.Y-bottom.Y)>.01)return null;
-                foreach(var rise in incident[next.Other].Where(link=>graph.Edges[link.Edge].Kind==ComponentKind.Elbow))
+                double symbolRise=SymbolLength(graph.Edges[tangent[0].Edge]);
+                int previousEdge=next.Edge,node=next.Other;
+                bool hasInclinedTangent=false;
+                var visited=new HashSet<int>();
+                while(visited.Add(node)&&incident.TryGetValue(node,out var adjacent))
                 {
-                    var outletCorner=graph.Nodes[rise.Other].Point;
-                    if(Math.Abs(outletCorner.X-top.X)>.01||Math.Abs(outletCorner.Y-top.Y)>.01)continue;
-                    if(incident[rise.Other].Any(link=>link.Edge!=rise.Edge&&
-                       graph.Edges[link.Edge].Source==graph.Edges[rise.Edge].Source&&
-                       Math.Abs(graph.Nodes[link.Other].Point.Z-outletCorner.Z)<.01))
-                        return (next.Edge,bottom,top,outletCorner.Z,SymbolLength(graph.Edges[tangent[0].Edge])+
-                            Math.Sign(outletCorner.Z-top.Z)*SymbolLength(graph.Edges[rise.Edge]));
+                    var onward=adjacent.Where(link=>link.Edge!=previousEdge&&graph.Edges[link.Edge].Kind==ComponentKind.Elbow).ToArray();
+                    if(onward.Length!=1||onward[0].Edge==i||graph.Edges[onward[0].Edge].Source==cross.Source)break;
+                    var step=onward[0];var from=graph.Nodes[node].Point;var to=graph.Nodes[step.Other].Point;
+                    double dx=to.X-from.X,dy=to.Y-from.Y,dz=to.Z-from.Z;
+                    bool vertical=Math.Abs(dx)<.01&&Math.Abs(dy)<.01;
+                    if(previousEdge==next.Edge&&!vertical)break;
+                    if(Math.Abs(dz)<.01)
+                        return (next.Edge,bottom,top,from.Z,symbolRise);
+                    double planeOffset=(dx*(second.Point.Y-first.Point.Y)-dy*(second.Point.X-first.Point.X))/first.Point.DistanceTo(second.Point);
+                    if(Math.Abs(planeOffset)>.01)break;
+                    var direction=IsometricProjection.Project(to,from,quarterTurns);
+                    double projectedLength=Math.Sqrt(direction.X*direction.X+direction.Y*direction.Y);
+                    symbolRise+=SymbolLength(graph.Edges[step.Edge])*(direction.Y-direction.X*paperSlope)/projectedLength;
+                    if(hasInclinedTangent&&vertical&&graph.Nodes[step.Other].Kind==RouteNodeKind.Port)
+                        return (next.Edge,bottom,top,to.Z,symbolRise);
+                    hasInclinedTangent|=!vertical;
+                    (previousEdge,node)=(step.Edge,step.Other);
                 }
                 return null;
             }
@@ -165,6 +191,8 @@ public sealed class SchematicLayout
             adjustments[i]=pipeExtensions.GetValueOrDefault(edge.Source)*fraction+
                 pipeExtensions.GetValueOrDefault(PipeEdgeKey(edge.Source,a,b));
         }
+        var symmetricPipes=SchematicVerticalSymmetry.Find(graph,incident,cycleSolver,upperBounds,adjustments);
+        bool widenReturns=true;
         Dictionary<int,SheetPoint> Arrange(double scale,IReadOnlyDictionary<int,double>? pipeLengths=null)
         {
             execution?.Report("Согласование длин участков");
@@ -172,8 +200,15 @@ public sealed class SchematicLayout
             for(int i=0;i<graph.Edges.Count;i++)
             {
                 desired[i]=demands[i]*scale+adjustments[i];
+                if(widenReturns&&returnWidths.TryGetValue(i,out double width))desired[i]=width;
+                desired[i]+=returnWidthExtensions.GetValueOrDefault(i);
                 if(pipeLengths is not null&&!dipLengths.ContainsKey(i)&&pipeLengths.TryGetValue(i,out double extended))desired[i]=extended;
                 if(isPipe[i])desired[i]=Math.Clamp(RoundPipeLength(desired[i]),lowerBounds[i],upperBounds[i]);
+            }
+            foreach(var group in symmetricPipes)
+            {
+                double length=group.Max(i=>desired[i]);
+                foreach(int i in group)desired[i]=length;
             }
             desired=cycleSolver.Constrain(desired,pipeGridStep,lowerBounds,execution);
             // Match the full vertical runs after loop/grid adjustment. The two legs are
@@ -237,6 +272,11 @@ public sealed class SchematicLayout
         double maxHeight=SheetComposition.Paper.Height-(compactLevel==3?20:compactLevel==0?55:compactLevel==1?75:95)-paperMargin;
         bool Fits(Dictionary<int,SheetPoint> p)=>p.Count>0&&p.Values.Max(v=>v.X)-p.Values.Min(v=>v.X)<=availableWidth&&p.Values.Max(v=>v.Y)-p.Values.Min(v=>v.Y)<=maxHeight;
         var minimum=Arrange(0);
+        if(!Fits(minimum)&&returnWidths.Count>0)
+        {
+            widenReturns=false;
+            minimum=Arrange(0);
+        }
         if(!Fits(minimum))throw new SheetCapacityException($"Minimum readable geometry does not fit one A2 sheet: {minimum.Values.Max(v=>v.X)-minimum.Values.Min(v=>v.X):F1} x {minimum.Values.Max(v=>v.Y)-minimum.Values.Min(v=>v.Y):F1}");
         double low=0,high=.2;
         // Minimum-density mode uses Arrange(0) unchanged: no scale search is needed.
@@ -247,7 +287,9 @@ public sealed class SchematicLayout
         BaseScale=low;
         var arranged=compactLevel==3?minimum:Arrange(low);
         var pipeEdges=Enumerable.Range(0,graph.Edges.Count).Where(i=>graph.Edges[i].Kind==ComponentKind.Pipe).ToArray();
-        var growablePipes=pipeEdges.Where(i=>double.IsPositiveInfinity(upperBounds[i])).ToArray();
+        var pairedEdges=symmetricPipes.SelectMany(group=>group).ToHashSet();
+        var growablePipes=pipeEdges.Where(i=>double.IsPositiveInfinity(upperBounds[i])&&!pairedEdges.Contains(i))
+            .Select(i=>new[]{i}).Concat(symmetricPipes).OrderBy(group=>group[0]).ToArray();
         double EdgeLength(int i,Dictionary<int,SheetPoint> p)
         {
             var edge=graph.Edges[i];var a=p[graph.Root(edge.A)];var b=p[graph.Root(edge.B)];return Math.Sqrt(Math.Pow(a.X-b.X,2)+Math.Pow(a.Y-b.Y,2));
@@ -269,8 +311,9 @@ public sealed class SchematicLayout
         // for a longer upward leg. Component geometry stays fixed at its project-library size.
         for(int iteration=0;iteration<(fixedScale is null&&compactLevel==0&&!cycleSolver.HasCycles?10:0);iteration++)
         {
-            var options=(from i in growablePipes from j in growablePipes where i<j orderby lengths[i]+lengths[j] select new[]{i,j})
-                .Concat(growablePipes.OrderBy(i=>lengths[i]).Select(i=>new[]{i}));
+            var options=(from first in growablePipes from second in growablePipes where first[0]<second[0]
+                         orderby lengths[first[0]]+lengths[second[0]] select first.Concat(second).ToArray())
+                .Concat(growablePipes.OrderBy(group=>lengths[group[0]]));
             bool changed=false;
             // Optional visual growth must not enumerate every pipe pair on every pass.
             // The main scale fit has already filled the available drawing area.

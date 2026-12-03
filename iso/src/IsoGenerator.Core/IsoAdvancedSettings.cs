@@ -41,6 +41,8 @@ public sealed class IsoAdvancedSettings
     public void Validate()
     {
         Validator.ValidateObject(this,new ValidationContext(this),validateAllProperties:true);
+        if(!MainLineWeightConverter.IsSupported(MainLineWeight))
+            throw new ValidationException("Выберите стандартную толщину основной линии из списка.");
         if(PipeGapOverride is {} gap&&(!double.IsFinite(gap)||gap<=0))
             throw new ValidationException("Переопределение разрыва трубы должно быть положительным конечным числом.");
         if(PaperRight-PaperLeft<40||PaperTop-PaperBottom<40)
@@ -53,6 +55,24 @@ public sealed class IsoAdvancedSettings
     {
         public void Dispose()=>active.Value=previous;
     }
+
+    public sealed class MainLineWeightConverter : DoubleConverter
+    {
+        static readonly double[] StandardWeights =
+        {
+            0, .05, .09, .13, .15, .18, .20, .25, .30, .35, .40, .50, .53, .60,
+            .70, .80, .90, 1, 1.06, 1.20, 1.40, 1.58, 2, 2.11
+        };
+
+        internal static bool IsSupported(double weight)=>StandardWeights.Contains(weight);
+        public override bool GetStandardValuesSupported(ITypeDescriptorContext? context)=>true;
+        public override bool GetStandardValuesExclusive(ITypeDescriptorContext? context)=>true;
+        public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context)=>new(StandardWeights);
+    }
+
+    [Description("Общая толщина линий труб, отводов, арматуры и других элементов изометрии.")]
+    [Category("Трубы и символы"),DisplayName("Толщина основной линии, мм"),TypeConverter(typeof(MainLineWeightConverter))]
+    public double MainLineWeight { get; set; } = .50;
 
     [Description("Задаёт кратность графических длин при растяжении труб на листе. Размерные числа берутся из модели.")]
     [Category("Трубы и символы"),DisplayName("Шаг длин труб на листе, мм"),Range(1,50)]
